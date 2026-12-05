@@ -181,7 +181,7 @@ class Engine:
             if self.scratching:
                 tau = 0.14 * self.sr
                 diff = self.scratch_pos - self.pos
-                target_rate = 4.4 * np.tanh((diff / tau) / 4.4)
+                target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
                 next_rate = self.rate + (target_rate - self.rate) * 0.65
                 if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
                     next_rate = 0.0
