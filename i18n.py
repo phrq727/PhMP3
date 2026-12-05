@@ -1,0 +1,139 @@
+# i18n.py — переводы PhPlayer (английский по умолчанию, русский — в настройках)
+# Ключ перевода = русский исходный текст, поэтому в коде пишем tr('Русский текст').
+import json
+import os
+
+STATE_FILE = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'PhMP3', 'state.json')
+
+
+def _read_lang():
+    try:
+        with open(STATE_FILE, encoding='utf-8') as f:
+            v = json.load(f).get('lang', 'en')
+    except Exception:
+        v = 'en'
+    return v if v in ('en', 'ru') else 'en'
+
+
+LANG = _read_lang()
+
+HELP_RU = (
+    'Пробел — играть / пауза\nCtrl+← / Ctrl+→ — предыдущий / следующий\n'
+    'Shift+← / Shift+→ — перемотка ±5 с\nCtrl+↑ / Ctrl+↓ — громкость\n'
+    'Ctrl+S — перемешать\nCtrl+R — повтор (выкл / трек / альбом)\n'
+    'Ctrl+L — в избранное\nCtrl+M — мини-режим\nCtrl+F — поиск\nCtrl+O — выбрать папку\n'
+    'F5 — обновить папку\nCtrl++ / Ctrl+- / Ctrl+0 — масштаб папок\n'
+    'Кнопка «Назад» на мышке — назад по папкам\n'
+    'Двойной клик по названию трека вверху — показать файл в папке\n\n'
+    'Медиаклавиши клавиатуры работают и когда окно не в фокусе.'
+)
+
+EN = {
+    # --- навигация и подсказки
+    'Плеер': 'Player',
+    'Библиотека': 'Library',
+    'Избранное': 'Favorites',
+    'Настройки': 'Settings',
+    'Текст песни': 'Lyrics',
+    'Очередь': 'Queue',
+    'Эквалайзер': 'Equalizer',
+    'Поиск (Ctrl+F)': 'Search (Ctrl+F)',
+    'Обновить папку (F5)': 'Refresh folder (F5)',
+    'Выключить / включить звук': 'Mute / unmute',
+    'Предыдущий (Ctrl+←)': 'Previous (Ctrl+←)',
+    'Играть / пауза (Пробел)': 'Play / pause (Space)',
+    'Следующий (Ctrl+→)': 'Next (Ctrl+→)',
+    'Перемешать (Ctrl+S)': 'Shuffle (Ctrl+S)',
+    'Повтор (Ctrl+R): выкл / трек / альбом': 'Repeat (Ctrl+R): off / track / album',
+    'В избранное (Ctrl+L)': 'Favorite (Ctrl+L)',
+    'Режим фокуса (F11)': 'Focus mode (F11)',
+    'Мини-режим (Ctrl+M)': 'Mini mode (Ctrl+M)',
+    'Закрыть (Esc)': 'Close (Esc)',
+    'Открыть / скрыть «Плеер»': 'Open / hide the Player',
+    'В корень библиотеки': 'Go to library root',
+    # --- экраны
+    'Выбери папку с музыкой': 'Choose a music folder',
+    'Выбери папку и трек': 'Choose a folder and a track',
+    'Выбрать папку': 'Choose folder',
+    'Плейлист': 'Playlists',
+    'Треки': 'Tracks',
+    'Назад': 'Back',
+    'Играть': 'Play',
+    'Вперемешку': 'Shuffle',
+    'Играть следующим': 'Play next',
+    'В избранное / убрать': 'Favorite / unfavorite',
+    # --- боковая панель
+    'Текста для этого трека нет': 'No lyrics for this track',
+    'Очистить очередь': 'Clear queue',
+    'Включить': 'Enable',
+    'Убрать из очереди': 'Remove from queue',
+    'Поставить первым': 'Move to top',
+    'Добавить в очередь': 'Add to queue',
+    'ДАЛЬШЕ В ОЧЕРЕДИ': 'UP NEXT IN QUEUE',
+    'ДАЛЕЕ В СПИСКЕ': 'NEXT IN LIST',
+    'Очередь пуста': 'Queue is empty',
+    'Плоский': 'Flat',
+    'Бас +': 'Bass +',
+    'Вокал': 'Vocal',
+    'Высокие +': 'Treble +',
+    'Рок': 'Rock',
+    # --- поиск
+    'Поиск по папкам и трекам…': 'Search folders and tracks…',
+    'по текстам': 'in lyrics',
+    '   —   папка': '   —   folder',
+    # --- настройки
+    'Выбрать папку (Ctrl+O)': 'Choose folder (Ctrl+O)',
+    'Шрифт': 'Font',
+    "По умолчанию (Mom's Typewriter)": "Default (Mom's Typewriter)",
+    'Выбрать шрифт…': 'Choose font…',
+    'Оформление': 'Appearance',
+    'Визуальный шум, зерно и потёртости': 'Visual noise, grain and wear',
+    'Пластинка (винил) на экране «Плеер»': 'Vinyl record on the Player screen',
+    'Масштаб папок (Ctrl+ / Ctrl− / Ctrl+0):': 'Folder size (Ctrl+ / Ctrl− / Ctrl+0):',
+    'Сброс': 'Reset',
+    'Интерфейс и управление': 'Interface and controls',
+    'Горячие клавиши': 'Keyboard shortcuts',
+    'Папка: ': 'Folder: ',
+    'Папка не выбрана': 'No folder selected',
+    'Текущий шрифт: ': 'Current font: ',
+    'Язык': 'Language',
+    'Приложение перезапустится, чтобы применить язык': 'The app will restart to apply the language',
+    # --- сообщения и диалоги (main.py)
+    'Не удалось загрузить файл шрифта': 'Could not load the font file',
+    'Выбрать из установленных…': 'Choose from installed…',
+    'Загрузить файл шрифта (.ttf / .otf)…': 'Load a font file (.ttf / .otf)…',
+    'Системный (Segoe UI)': 'System (Segoe UI)',
+    'Шрифт интерфейса': 'Interface font',
+    'Файл шрифта': 'Font file',
+    'Шрифты (*.ttf *.otf)': 'Fonts (*.ttf *.otf)',
+    'Папка с музыкой': 'Music folder',
+    'Папка обновлена': 'Folder refreshed',
+    'Не удалось открыть: ': 'Could not open: ',
+    'файл не найден': 'file not found',
+    'файл не поддерживается или повреждён': 'unsupported or damaged file',
+    'Папка с музыкой не найдена: ': 'Music folder not found: ',
+    'Файл не найден: ': 'File not found: ',
+    'Не удалось открыть папку': 'Could not open the folder',
+    'Неподдерживаемый файл': 'Unsupported file',
+    'Звуковое устройство восстановлено': 'Audio device restored',
+    'Нет доступа к звуковому устройству': 'Cannot access the audio device',
+    'Не удалось открыть звуковое устройство. Проверь, что оно подключено — плеер будет пробовать снова.':
+        'Could not open the audio device. Check that it is connected — the player will keep trying.',
+    HELP_RU: (
+        'Space — play / pause\nCtrl+← / Ctrl+→ — previous / next\n'
+        'Shift+← / Shift+→ — seek ±5 s\nCtrl+↑ / Ctrl+↓ — volume\n'
+        'Ctrl+S — shuffle\nCtrl+R — repeat (off / track / album)\n'
+        'Ctrl+L — favorite\nCtrl+M — mini mode\nCtrl+F — search\nCtrl+O — choose folder\n'
+        'F5 — refresh folder\nCtrl++ / Ctrl+- / Ctrl+0 — folder size\n'
+        'Mouse "Back" button — go back through folders\n'
+        'Double-click the track title at the top — show the file in its folder\n\n'
+        'Keyboard media keys work even when the window is not focused.'
+    ),
+}
+
+
+def tr(s):
+    """Русский исходник -> текущий язык (если перевода нет, вернёт как есть)."""
+    if LANG == 'en':
+        return EN.get(s, s)
+    return s

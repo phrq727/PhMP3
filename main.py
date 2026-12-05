@@ -1,0 +1,1708 @@
+# PhMP3 — плеер для папочной библиотеки
+# PhMP3-patch-v1
+# pip install PySide6 numpy scipy miniaudio sounddevice mutagen
+import sys, os, re, json, random, threading, bisect, base64, time, subprocess
+
+import numpy as np
+import sounddevice as sd
+import miniaudio
+import mutagen
+from mutagen.flac import FLAC, Picture
+from mutagen.mp4 import MP4
+from scipy.signal import sosfilt
+
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF, QSize, QEvent, QUrl
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtGui import (QPixmap, QPainter, QColor, QFont, QPainterPath, QLinearGradient,
+                           QKeySequence, QShortcut, QTextCursor, QTextFormat, QTextCharFormat, QBrush, QIcon,
+                           QCursor, QFontDatabase, QDesktopServices, QGuiApplication)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
+                               QTreeWidget, QTreeWidgetItem, QLineEdit, QPushButton, QLabel, QSlider,
+                               QTabWidget, QTextEdit, QCheckBox, QListWidget, QListWidgetItem, QComboBox,
+                               QFileDialog, QMenu, QStyle, QDialog, QMessageBox, QFrame, QSizePolicy, QStackedWidget, QFontDialog)
+
+from icons import make_icon
+import i18n
+from i18n import tr
+import ui_immersive
+from ui_immersive import ImmersiveView
+
+AUDIO = {'.mp3', '.flac', '.ogg', '.wav'}
+PATH, KIND = Qt.UserRole, Qt.UserRole + 1
+STATE_FILE = i18n.STATE_FILE
+DEFAULT_FONT_FILE = 'font.ttf'
+LOG_FILE = os.path.join(os.path.dirname(STATE_FILE), 'error.log')
+SINGLE_NAME = 'PhMP3.SingleInstance.v1'
+
+
+def resource(rel):
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+def default_font_path():
+    for cand in (
+        resource(DEFAULT_FONT_FILE),
+        resource(os.path.join('assets', DEFAULT_FONT_FILE)),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_FONT_FILE),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return ''
+
+
+EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+EQ_PRESETS = {
+    'Плоский': [0] * 10,
+    'Бас +': [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    'Вокал': [-2, -2, -1, 1, 3, 4, 3, 1, 0, -1],
+    'Высокие +': [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
+    'Рок': [4, 3, 1, -1, -2, -1, 2, 3, 4, 4],
+}
+
+QSS = """
+* { font-family: "Segoe UI"; font-size: 13px; color: #ddd8e6; }
+QMainWindow, QDialog, QWidget#root { background: #08070b; }
+QTreeWidget, QListWidget, QTextEdit, QLineEdit, QComboBox { background: #100e15; border: 1px solid #25212f; border-radius: 3px; padding: 4px; }
+QTreeWidget::item { padding: 4px; } QTreeWidget::item:selected, QListWidget::item:selected { background: #3e3059; border-radius: 2px; }
+QTreeWidget::item:hover, QListWidget::item:hover { background: #1a1722; }
+QLineEdit:focus { border: 1px solid #7d65ad; }
+QPushButton { background: #16131d; border: 1px solid #282334; border-radius: 3px; padding: 6px 10px; }
+QPushButton:hover { background: #221d2d; border-color: #463a61; } QPushButton:checked { background: #4b3970; color: white; border-color: #8269b5; }
+QPushButton#play { background: #e6e1f0; border: none; border-radius: 20px; min-width: 42px; min-height: 42px; }
+QPushButton#play:hover { background: #ffffff; }
+QPushButton#flat { font-size: 15px; padding: 4px 8px; }
+QTabWidget::pane { border: none; } QTabBar::tab { background: #100e15; border: 1px solid #221e2b; padding: 7px 14px; border-radius: 3px; margin-right: 4px; }
+QTabBar::tab:selected { background: #3e3059; color: white; border-color: #7d65ad; }
+QSlider::groove:horizontal { height: 3px; background: #262230; border-radius: 1px; }
+QSlider::sub-page:horizontal { background: #8469b8; border-radius: 1px; }
+QSlider::handle:horizontal { background: #cfc5e3; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }
+QSlider::groove:vertical { width: 3px; background: #262230; border-radius: 1px; }
+QSlider::handle:vertical { background: #cfc5e3; width: 10px; height: 10px; margin: 0 -4px; border-radius: 5px; }
+QScrollBar:vertical { background: transparent; width: 8px; } QScrollBar::handle:vertical { background: #2c2738; border-radius: 2px; min-height: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; } QScrollBar:horizontal { height: 0; }
+QCheckBox::indicator { width: 14px; height: 14px; border-radius: 2px; background: #16131d; border: 1px solid #352e45; }
+QCheckBox::indicator:checked { background: #7d65ad; border-color: #a68ed4; }
+QMenu { background: #0e0c13; border: 1px solid #2c2738; padding: 4px 0; } QMenu::item { padding: 7px 22px; color: #ddd8e6; } QMenu::item:selected { background: #3a2d54; color: #ffffff; }
+"""
+
+
+def nat(s):
+    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', s.lower())]
+
+
+def fmt(sec):
+    sec = int(max(0, sec))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f'{h}:{m:02d}:{s:02d}' if h > 0 else f'{m}:{s:02d}'
+
+
+# ---------------------------------------------------------------- аудио-движок
+class Engine:
+    def __init__(self):
+        try:
+            self.sr = int(sd.query_devices(kind='output')['default_samplerate'])
+        except Exception:
+            self.sr = 44100
+        self.data = None
+        self.pos = 0
+        self.playing = False
+        self.ended = False
+        self.tap = None
+        self.volume = 0.8
+        self.eq_on = False
+        self.gains = [0.0] * 10
+        self.lock = threading.Lock()
+        self.zi = np.zeros((10, 2, 2))
+        self._calc()
+        self.stream = None
+        self.audio_error = ''
+        self.open_stream()
+
+    def open_stream(self):
+        """Открывает (или переоткрывает) аудиовыход. True — получилось."""
+        try:
+            if self.stream is not None:
+                try:
+                    self.stream.close()
+                except Exception:
+                    pass
+            self.stream = sd.OutputStream(samplerate=self.sr, channels=2, dtype='float32',
+                                          blocksize=2048, callback=self._cb)
+            self.stream.start()
+            self.audio_error = ''
+            return True
+        except Exception as e:
+            self.stream = None
+            self.audio_error = str(e)
+            return False
+
+    def stream_alive(self):
+        try:
+            return self.stream is not None and bool(self.stream.active)
+        except Exception:
+            return False
+
+    def _calc(self):
+        rows = []
+        for f, g in zip(EQ_FREQS, self.gains):
+            A = 10 ** (g / 40)
+            w = 2 * np.pi * f / self.sr
+            al = np.sin(w) / (2 * 1.41)
+            c = np.cos(w)
+            b0, b1, b2 = 1 + al * A, -2 * c, 1 - al * A
+            a0, a1, a2 = 1 + al / A, -2 * c, 1 - al / A
+            rows.append([b0 / a0, b1 / a0, b2 / a0, 1, a1 / a0, a2 / a0])
+        self.sos = np.array(rows)
+        self.pre = 10 ** (-max(0, max(self.gains)) / 20)
+
+    def set_gains(self, gains):
+        with self.lock:
+            self.gains = list(gains)
+            self._calc()
+
+    def _cb(self, out, frames, t, status):
+        with self.lock:
+            d = self.data
+            if d is None or not self.playing:
+                out.fill(0)
+                return
+            p = self.pos
+            chunk = d[p:p + frames]
+            n = len(chunk)
+            buf = np.zeros((frames, 2), np.float64)
+            if n:
+                buf[:n] = chunk * (1 / 32768)
+            if self.eq_on:
+                buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
+                buf *= self.pre
+            buf *= self.volume
+            np.clip(buf, -1, 1, out=buf)
+            out[:] = buf
+            self.pos = p + n
+            if n < frames:
+                self.playing = False
+                self.ended = True
+
+    def set_data(self, arr):
+        with self.lock:
+            self.data = arr
+            self.pos = 0
+            self.zi = np.zeros((10, 2, 2))
+            self.playing = False
+            self.ended = False
+
+    def clear(self):
+        self.set_data(None)
+
+    def seek(self, sec):
+        with self.lock:
+            if self.data is not None:
+                self.pos = max(0, min(int(sec * self.sr), len(self.data)))
+                self.ended = False
+                self.zi = np.zeros((10, 2, 2))
+
+    def position(self):
+        return self.pos / self.sr
+
+    def duration(self):
+        return len(self.data) / self.sr if self.data is not None else 0.0
+
+
+class Loader(QObject):
+    done = Signal(int, object, str)
+
+    def load(self, token, path, sr):
+        def work():
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                dec = miniaudio.decode(raw, output_format=miniaudio.SampleFormat.SIGNED16,
+                                       nchannels=2, sample_rate=sr)
+                arr = np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
+                self.done.emit(token, arr, '')
+            except Exception as e:
+                if isinstance(e, OSError) and not os.path.exists(path):
+                    msg = tr('файл не найден')
+                else:
+                    msg = tr('файл не поддерживается или повреждён')
+                self.done.emit(token, None, msg)
+        threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- метаданные, обложки, тексты
+def read_meta(path):
+    artist, cover = '', None
+    try:
+        f = mutagen.File(path)
+        if f is not None:
+            if isinstance(f, FLAC) and f.pictures:
+                cover = f.pictures[0].data
+            elif isinstance(f, MP4) and f.tags and 'covr' in f.tags:
+                cover = bytes(f.tags['covr'][0])
+            elif f.tags is not None:
+                if hasattr(f.tags, 'getall'):
+                    ap = f.tags.getall('APIC')
+                    if ap:
+                        cover = ap[0].data
+                elif 'metadata_block_picture' in f.tags:
+                    cover = Picture(base64.b64decode(f.tags['metadata_block_picture'][0])).data
+        e = mutagen.File(path, easy=True)
+        if e is not None and e.get('artist'):
+            artist = str(e['artist'][0])
+    except Exception:
+        pass
+    return artist, cover
+
+
+def read_duration(path):
+    try:
+        f = mutagen.File(path)
+        if f is not None and getattr(f, 'info', None) is not None:
+            return float(getattr(f.info, 'length', 0.0) or 0.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def find_cover_file(path):
+    d = os.path.dirname(path)
+    try:
+        names = {n.lower(): n for n in os.listdir(d)}
+    except OSError:
+        return None
+    for c in ('cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png', 'front.jpg'):
+        if c in names:
+            return os.path.join(d, names[c])
+    return None
+
+
+def find_lyrics(path):
+    d = os.path.dirname(path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cands = []
+    try:
+        for n in os.listdir(d):
+            if n.lower() == 'тексты' and os.path.isdir(os.path.join(d, n)):
+                cands.append(os.path.join(d, n, stem + '.txt'))
+    except OSError:
+        pass
+    cands.append(os.path.join(d, stem + '.txt'))
+    for c in cands:
+        if os.path.isfile(c):
+            try:
+                raw = open(c, 'rb').read()
+            except OSError:
+                continue
+            for enc in ('utf-8-sig', 'cp1251'):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    pass
+            return raw.decode('utf-8', 'replace')
+    return ''
+
+
+TS = re.compile(r'^\s*\[(\d+):(\d+(?:[.,]\d+)?)\]\s*')
+
+
+def parse_lyrics(text):
+    lines = text.splitlines()
+    times, clean, hit, last = [], [], 0, 0.0
+    for l in lines:
+        m = TS.match(l)
+        if m:
+            last = max(last, int(m[1]) * 60 + float(m[2].replace(',', '.')))
+            hit += 1
+            clean.append(TS.sub('', l))
+        else:
+            clean.append(l)
+        times.append(last)
+    if hit < 3:
+        return lines, None
+    return clean, times
+
+
+def placeholder(size=600):
+    pm = QPixmap(size, size)
+    p = QPainter(pm)
+    g = QLinearGradient(0, 0, size, size)
+    g.setColorAt(0, QColor('#121018'))
+    g.setColorAt(1, QColor('#2c223e'))
+    p.fillRect(0, 0, size, size, g)
+    p.setPen(QColor(225, 220, 238, 120))
+    p.setFont(QFont(ui_immersive.FONT, size // 3))
+    p.drawText(pm.rect(), Qt.AlignCenter, '♪')
+    p.end()
+    return pm
+
+
+def rounded(pix, size):
+    pix = pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    out = QPixmap(pix.size())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(out.rect()), 4, 4)
+    p.setClipPath(path)
+    p.drawPixmap(0, 0, pix)
+    p.end()
+    return out
+
+
+# ---------------------------------------------------------------- виджеты
+class ClickSlider(QSlider):
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            if self.orientation() == Qt.Horizontal:
+                v = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), int(e.position().x()), self.width())
+            else:
+                v = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), int(e.position().y()), self.height(), True)
+            self.setValue(v)
+        super().mousePressEvent(e)
+
+
+class FloatDialog(QDialog):
+    closed = Signal()
+
+    def closeEvent(self, e):
+        self.closed.emit()
+        super().closeEvent(e)
+
+
+class LyricsPanel(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.times, self.cur, self.fsize = None, -1, 15
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        self.b_minus, self.b_plus = QPushButton('A−'), QPushButton('A+')
+        self.auto = QCheckBox('Автопрокрутка')
+        self.auto.setChecked(False)
+        self.b_pop = QPushButton('Отдельное окно')
+        self.b_minus.clicked.connect(lambda: self.set_size(self.fsize - 1))
+        self.b_plus.clicked.connect(lambda: self.set_size(self.fsize + 1))
+        for w in (self.b_minus, self.b_plus, self.auto):
+            bar.addWidget(w)
+        bar.addStretch()
+        bar.addWidget(self.b_pop)
+        self.edit = QTextEdit()
+        self.edit.setReadOnly(True)
+        self.edit.setPlaceholderText('Текст не найден')
+        lay.addLayout(bar)
+        lay.addWidget(self.edit)
+        self.set_size(15)
+
+    def set_size(self, s):
+        self.fsize = max(9, min(40, s))
+        self.edit.setFont(QFont(QApplication.font().family(), self.fsize))
+
+    def set_text(self, text):
+        lines, self.times = parse_lyrics(text)
+        self.cur = -1
+        self.edit.setExtraSelections([])
+        self.edit.setPlainText('\n'.join(lines))
+        self.edit.verticalScrollBar().setValue(0)
+
+    def sync(self, pos, dur):
+        if not self.auto.isChecked():
+            return
+        if self.times:
+            i = bisect.bisect_right(self.times, pos) - 1
+            if i != self.cur:
+                self.cur = i
+                self.highlight(i)
+        elif dur > 0:
+            sb = self.edit.verticalScrollBar()
+            sb.setValue(int(sb.maximum() * min(1.0, pos / dur)))
+
+    def highlight(self, i):
+        if i < 0:
+            self.edit.setExtraSelections([])
+            return
+        blk = self.edit.document().findBlockByNumber(i)
+        cur = QTextCursor(blk)
+        f = QTextCharFormat()
+        f.setBackground(QColor(115, 88, 168, 95))
+        f.setProperty(QTextFormat.FullWidthSelection, True)
+        sel = QTextEdit.ExtraSelection()
+        sel.cursor = cur
+        sel.format = f
+        self.edit.setExtraSelections([sel])
+        r = self.edit.cursorRect(cur)
+        sb = self.edit.verticalScrollBar()
+        sb.setValue(sb.value() + r.center().y() - self.edit.viewport().height() // 2)
+
+
+# ---------------------------------------------------------------- главное окно
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('PhMP3')
+        self.resize(1300, 800)
+        self.eng = Engine()
+        self.loader = Loader()
+        self.loader.done.connect(self.on_loaded)
+        self.st = self.load_state()
+        self.font_family, self.font_file, self.font_custom = 'Segoe UI', '', False
+        self._init_font()
+        self.favs, self.heard = set(self.st.get('favs', [])), set(self.st.get('heard', []))
+        self.items, self.lcache = {}, {}
+        self.playlist, self.order, self.opos = [], [], 0
+        self.queue, self.history = [], []
+        self.root, self.cur, self.token = '', None, 0
+        self.pending = (0.0, False)
+        self.shuffle, self.repeat = self.st.get('shuffle', False), self.st.get('repeat', 0)
+        self.cover_pix, self.float_dlg, self.mini = None, None, False
+        self.dragging, self.marked, self.keys = False, False, {}
+        self.lib_rev = 0
+        self._fails = 0
+        self._audio_try = 0.0
+        self._restart = False
+        self._media_ts = {}
+        self.setAcceptDrops(True)
+        self._win_pos = self.st.get('win_pos')
+        self._restored_snap = None
+        if sys.platform == 'win32':
+            import ctypes
+            for vk in (0xB0, 0xB1, 0xB2, 0xB3):
+                ctypes.windll.user32.GetAsyncKeyState(vk)
+        QApplication.instance().installEventFilter(self)
+        self.ico_dir = self.style().standardIcon(QStyle.SP_DirIcon)
+        self.ico_trk = self.style().standardIcon(QStyle.SP_MediaPlay)
+        self.build_ui()
+        self.eng.volume = (self.vol.value() / 100) ** 2
+        self.lyrics.set_size(self.st.get('fsize', 15))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.start(33)
+        r = self.st.get('root', '')
+        if r and os.path.isdir(r):
+            self.load_root(r)
+            c = self.st.get('cur')
+            if c and c in self.items:
+                self.set_playlist(self.siblings(self.items[c]), c)
+                self.play_path(c, push=False, from_pos=self.st.get('pos', 0.0), autoplay=False)
+        elif r:
+            QTimer.singleShot(700, lambda: self.statusBar().showMessage(
+                tr('Папка с музыкой не найдена: ') + r, 8000))
+        if self.eng.audio_error:
+            QTimer.singleShot(900, self.audio_warning)
+
+    def _init_font(self):
+        custom = bool(self.st.get('font_custom', False))
+        ff = self.st.get('font_file', '')
+        fam = self.st.get('font', '')
+        if custom or (ff and os.path.isfile(ff)):
+            self.apply_font(fam, ff, notify=False, custom=True)
+        else:
+            self.apply_default_font(notify=False)
+
+    def apply_default_font(self, notify=True):
+        df = default_font_path()
+        if df:
+            self.apply_font(None, df, notify=notify, custom=False)
+        else:
+            self.apply_font('Segoe UI', '', notify=False, custom=False)
+
+    # ---------- состояние
+    def load_state(self):
+        try:
+            with open(STATE_FILE, encoding='utf-8') as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def save_state(self):
+        d = dict(root=self.root, cur=self.cur, pos=self.eng.position(), volume=self.vol.value(),
+                 eq_on=self.eq_on.isChecked(), gains=[s.value() for s in self.eq_sliders],
+                 shuffle=self.shuffle, repeat=self.repeat, favs=sorted(self.favs),
+                 heard=sorted(self.heard), fsize=self.lyrics.fsize,
+                 vinyl=self.imm.vinyl, lang=i18n.LANG,
+                 grunge=self.imm.grunge,
+                 font=self.font_family, font_file=self.font_file, font_custom=self.font_custom,
+                 shelf_scale=self.imm.shelf_scale,
+                 win_pos=self._capture_win_pos())
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            tmp = STATE_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+    def closeEvent(self, e):
+        self.save_state()
+        QApplication.instance().removeEventFilter(self)
+        if self.float_dlg:
+            self.float_dlg.close()
+        try:
+            if self.eng.stream is not None:
+                self.eng.stream.stop()
+        except Exception:
+            pass
+        srv = getattr(self, 'single', None)
+        if srv is not None:
+            srv.close()
+        e.accept()
+
+    # ---------- интерфейс
+    def btn(self, text, tip, cb, name='flat', checkable=False, icon=None):
+        b = QPushButton(text)
+        if icon:
+            b.setIcon(make_icon(icon, '#08070b' if name == 'play' else '#e0dce8'))
+            b.setIconSize(QSize(24, 24) if name == 'play' else QSize(20, 20))
+        b.setObjectName(name)
+        b.setToolTip(tip)
+        b.setCheckable(checkable)
+        b.setCursor(Qt.PointingHandCursor)
+        b.clicked.connect(cb)
+        return b
+
+    def build_ui(self):
+        # Классический интерфейс удалён. Эти виджеты (дерево, очередь, эквалайзер, громкость…) остаются
+        # скрытыми «моделями», из которых новый интерфейс берёт данные; на экран они не выводятся.
+        c = QWidget()
+        c.setObjectName('root')
+        self._legacy = c
+        main = QVBoxLayout(c)
+        self.split = QSplitter(Qt.Horizontal)
+        main.addWidget(self.split, 1)
+
+        # левая панель: библиотека
+        self.left = QWidget()
+        ll = QVBoxLayout(self.left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Поиск (Ctrl+F)…')
+        self.search.setClearButtonEnabled(True)
+        self.sdeb = QTimer(self)
+        self.sdeb.setSingleShot(True)
+        self.sdeb.timeout.connect(self.apply_filter)
+        self.search.textChanged.connect(lambda: self.sdeb.start(250))
+        opts = QHBoxLayout()
+        self.chk_lyr = QCheckBox('в текстах')
+        self.chk_lyr.toggled.connect(self.apply_filter)
+        self.btn_favf = self.btn(' избранное', 'Показать только избранное', self.apply_filter, 'flat', True, icon='heart')
+        opts.addWidget(self.chk_lyr)
+        opts.addStretch()
+        opts.addWidget(self.btn_favf)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.tree_menu)
+        self.tree.itemActivated.connect(self.on_activate)
+        top = QHBoxLayout()
+        top.addWidget(self.btn(' Папка', 'Выбрать корневую папку (Ctrl+O)', self.choose_root, 'flat', icon='folder'))
+        top.addWidget(self.btn('', 'Обновить папку (F5)', self.reload_root, 'flat', icon='refresh'))
+        self.lbl_root = QLabel('')
+        self.lbl_root.setStyleSheet('color:#8a8499')
+        top.addWidget(self.lbl_root, 1)
+        ll.addLayout(top)
+        ll.addWidget(self.search)
+        ll.addLayout(opts)
+        ll.addWidget(self.tree, 1)
+
+        # центр: обложка
+        mid = QWidget()
+        ml = QVBoxLayout(mid)
+        self.cover = QLabel()
+        self.cover.setAlignment(Qt.AlignCenter)
+        self.cover.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.cover.setMinimumSize(120, 120)
+        self.lbl_title = QLabel(tr('Выбери папку и трек'))
+        self.lbl_title.setAlignment(Qt.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet('font-size:20px;font-weight:600')
+        self.lbl_sub = QLabel('')
+        self.lbl_sub.setAlignment(Qt.AlignCenter)
+        self.lbl_sub.setWordWrap(True)
+        self.lbl_sub.setStyleSheet('color:#8a8499')
+        ml.addWidget(self.cover, 1)
+        ml.addWidget(self.lbl_title)
+        ml.addWidget(self.lbl_sub)
+        self.cover_pix = placeholder()
+
+        # правая панель: текст / очередь / эквалайзер
+        self.right = QWidget()
+        rl = QVBoxLayout(self.right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        self.lyrics = LyricsPanel()
+        self.lyrics.b_pop.clicked.connect(self.toggle_popout)
+        self.tabs.addTab(self.lyrics, 'Текст')
+        self.tabs.addTab(self.build_queue_tab(), 'Очередь')
+        self.tabs.addTab(self.build_eq_tab(), 'Эквалайзер')
+        rl.addWidget(self.tabs)
+
+        self.split.addWidget(self.left)
+        self.split.addWidget(mid)
+        self.split.addWidget(self.right)
+        self.split.setSizes([340, 540, 400])
+
+        # нижняя панель
+        bar = QFrame()
+        bar.setStyleSheet('QFrame{background:#100e15;border:1px solid #24202e;border-radius:4px}')
+        bl = QHBoxLayout(bar)
+        self.b_shuf = self.btn('', 'Перемешать (Ctrl+S)', self.toggle_shuffle, 'flat', True, icon='shuffle')
+        self.b_shuf.setChecked(self.shuffle)
+        self.b_prev = self.btn('', 'Предыдущий (Ctrl+←)', self.prev_track, icon='prev')
+        self.b_play = self.btn('', 'Играть / пауза (Пробел)', self.toggle_play, 'play', icon='play')
+        self.b_next = self.btn('', 'Следующий (Ctrl+→)', lambda: self.next_track(), icon='next')
+        self.b_rep = self.btn('', 'Повтор (Ctrl+R): выкл / трек / альбом', self.toggle_repeat, 'flat', True, icon='repeat')
+        self.upd_repeat()
+        self.t_cur, self.t_tot = QLabel('0:00'), QLabel('0:00')
+        self.seek = ClickSlider(Qt.Horizontal)
+        self.seek.setRange(0, 1000)
+        self.seek.sliderPressed.connect(lambda: setattr(self, 'dragging', True))
+        self.seek.sliderReleased.connect(self.seek_release)
+        self.b_fav = self.btn('', 'В избранное (Ctrl+L)', self.toggle_fav, icon='heart')
+        self.vol = ClickSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(self.st.get('volume', 80))
+        self.vol.setFixedWidth(110)
+        self.vol.valueChanged.connect(lambda v: setattr(self.eng, 'volume', (v / 100) ** 2))
+        self.b_mini = self.btn('', 'Мини-режим (Ctrl+M)', self.toggle_mini, icon='mini')
+        self.b_help = self.btn('', 'Горячие клавиши', self.show_help, icon='keyboard')
+        self.b_font = self.btn('Aa', tr('Шрифт интерфейса'), self.choose_font)
+        self.extra = [self.b_shuf, self.b_rep, self.b_fav, self.vol, self.b_help, self.b_font]
+        self.vol_icon = QLabel()
+        self.vol_icon.setPixmap(make_icon('volume', '#e0dce8').pixmap(18, 18))
+        self.extra.append(self.vol_icon)
+        for w in (self.b_shuf, self.b_prev, self.b_play, self.b_next, self.b_rep, self.t_cur):
+            bl.addWidget(w)
+        bl.addWidget(self.seek, 1)
+        for w in (self.t_tot, self.b_fav, self.vol_icon, self.vol, self.b_mini, self.b_help, self.b_font):
+            bl.addWidget(w)
+        main.addWidget(bar)
+
+        for key, fn in [('Space', self.toggle_play), ('Ctrl+Right', lambda: self.next_track()),
+                        ('Ctrl+Left', self.prev_track), ('Shift+Right', lambda: self.seek_rel(5)),
+                        ('Shift+Left', lambda: self.seek_rel(-5)),
+                        ('Ctrl+Up', lambda: self.vol.setValue(self.vol.value() + 5)),
+                        ('Ctrl+Down', lambda: self.vol.setValue(self.vol.value() - 5)),
+                        ('Ctrl+S', self.b_shuf.click), ('Ctrl+R', self.b_rep.click),
+                        ('Ctrl+L', self.toggle_fav), ('Ctrl+M', self.toggle_mini),
+                        ('Ctrl+F', self.focus_search),
+                        ('Ctrl+O', self.choose_root),
+                        ('F5', self.reload_root)]:
+            QShortcut(QKeySequence(key), self, activated=fn)
+        QShortcut(QKeySequence('F11'), self, activated=self.toggle_focus)
+        QShortcut(QKeySequence('Esc'), self, activated=self.on_escape)
+        self.imm = ImmersiveView(self, sys.modules[__name__])
+        self.setCentralWidget(self.imm)
+
+    def apply_font(self, family, path, notify=True, custom=True):
+        if path and os.path.isfile(path):
+            fid = QFontDatabase.addApplicationFont(path)
+            fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+            if fams:
+                family = fams[0]
+            else:
+                path = ''
+                if notify:
+                    self.statusBar().showMessage(tr('Не удалось загрузить файл шрифта'), 5000)
+        else:
+            path = ''
+        family = (family or 'Segoe UI').replace('"', '')
+        self.font_family, self.font_file, self.font_custom = family, path, bool(custom)
+        ui_immersive.FONT = family
+        app = QApplication.instance()
+        f = app.font()
+        f.setFamily(family)
+        app.setFont(f)
+        app.setStyleSheet(QSS.replace('font-family: "Segoe UI";', f'font-family: "{family}";'))
+        if hasattr(self, 'lyrics'):
+            self.lyrics.set_size(self.lyrics.fsize)
+        if hasattr(self, 'imm'):
+            self.imm.on_font_changed()
+
+    def choose_font(self):
+        m = QMenu(self)
+        a0 = m.addAction(tr("По умолчанию (Mom's Typewriter)"))
+        a1 = m.addAction(tr('Выбрать из установленных…'))
+        a2 = m.addAction(tr('Загрузить файл шрифта (.ttf / .otf)…'))
+        a3 = m.addAction(tr('Системный (Segoe UI)'))
+        r = m.exec(QCursor.pos())
+        if r == a0:
+            self.apply_default_font()
+        elif r == a1:
+            res = QFontDialog.getFont(QFont(self.font_family), self, tr('Шрифт интерфейса'))
+            ok, f = res if isinstance(res[0], bool) else (res[1], res[0])
+            if ok:
+                self.apply_font(f.family(), '', custom=True)
+        elif r == a2:
+            path, _ = QFileDialog.getOpenFileName(self, tr('Файл шрифта'), '', tr('Шрифты (*.ttf *.otf)'))
+            if path:
+                self.apply_font(None, path, custom=True)
+        elif r == a3:
+            self.apply_font('Segoe UI', '', custom=True)
+
+    def is_imm(self):
+        return True
+
+    def focus_search(self):
+        if self.is_imm():
+            self.imm.search.open()
+        else:
+            self.search.setFocus()
+            self.search.selectAll()
+
+    def toggle_focus(self):
+        if self.is_imm():
+            self.imm.toggle_focus()
+        elif self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def on_escape(self):
+        if self.is_imm():
+            self.imm.escape()
+        elif self.isFullScreen():
+            self.showNormal()
+
+    def build_queue_tab(self):
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        self.qlist = QListWidget()
+        self.qlist.setDragDropMode(QListWidget.InternalMove)
+        self.qlist.model().rowsMoved.connect(self.sync_queue)
+        self.qlist.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.qlist.customContextMenuRequested.connect(self.queue_menu)
+        self.qlist.itemDoubleClicked.connect(self.queue_play)
+        row = QHBoxLayout()
+        row.addWidget(QLabel('Играет следом (перетаскивай, ПКМ — убрать)'))
+        row.addStretch()
+        row.addWidget(self.btn('Очистить', 'Очистить очередь', self.clear_queue, 'flat'))
+        l.addLayout(row)
+        l.addWidget(self.qlist)
+        return w
+
+    def build_eq_tab(self):
+        w = QWidget()
+        l = QVBoxLayout(w)
+        top = QHBoxLayout()
+        self.eq_on = QCheckBox('Включить')
+        self.eq_on.setChecked(self.st.get('eq_on', False))
+        self.eq_on.toggled.connect(lambda v: setattr(self.eng, 'eq_on', v))
+        self.eng.eq_on = self.eq_on.isChecked()
+        self.eq_combo = QComboBox()
+        self.eq_combo.addItems(list(EQ_PRESETS))
+        self.eq_combo.activated.connect(lambda: self.set_eq(EQ_PRESETS[self.eq_combo.currentText()]))
+        top.addWidget(self.eq_on)
+        top.addStretch()
+        top.addWidget(self.eq_combo)
+        l.addLayout(top)
+        row = QHBoxLayout()
+        self.eq_sliders = []
+        gains = self.st.get('gains', [0] * 10)
+        for f, g in zip(EQ_FREQS, gains):
+            col = QVBoxLayout()
+            s = ClickSlider(Qt.Vertical)
+            s.setRange(-12, 12)
+            s.setValue(int(g))
+            s.valueChanged.connect(self.eq_changed)
+            self.eq_sliders.append(s)
+            lab = QLabel(f'{f // 1000}k' if f >= 1000 else str(f))
+            lab.setAlignment(Qt.AlignCenter)
+            col.addWidget(s, 1, Qt.AlignHCenter)
+            col.addWidget(lab)
+            row.addLayout(col)
+        l.addLayout(row, 1)
+        l.addWidget(QLabel('±12 дБ'), 0, Qt.AlignHCenter)
+        self.eng.set_gains([s.value() for s in self.eq_sliders])
+        return w
+
+    def eq_changed(self):
+        self.eng.set_gains([s.value() for s in self.eq_sliders])
+
+    def set_eq(self, g):
+        for s, v in zip(self.eq_sliders, g):
+            s.setValue(v)
+
+    # ---------- библиотека
+    def choose_root(self):
+        d = QFileDialog.getExistingDirectory(self, tr('Папка с музыкой'), self.root or os.path.expanduser('~'))
+        if d:
+            self.load_root(os.path.normpath(d))
+
+    def load_root(self, root):
+        self.root = root
+        self.tree.clear()
+        self.items.clear()
+        self.lcache.clear()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            n = self.build(self.tree.invisibleRootItem(), root)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.lbl_root.setText(f'{os.path.basename(root)} · {n} треков')
+        self.tree.expandToDepth(0)
+        for p in list(self.items):
+            self.refresh_item(p)
+        self.apply_filter()
+        self.lib_rev += 1
+
+    def reload_root(self):
+        if not self.root or not os.path.isdir(self.root):
+            return
+        cur = self.cur
+        self.load_root(self.root)
+        if cur and cur in self.items:
+            self.update_track_ui(cur)
+            if hasattr(self, 'imm'):
+                self.imm.refresh_current_cover()
+        self.statusBar().showMessage(tr('Папка обновлена'), 2500)
+
+    def zoom_shelf(self, delta):
+        if self.is_imm() and self.imm.is_shelf_active() and not self.imm.search.isVisible():
+            self.imm.zoom_shelf(delta)
+
+    def stop_track(self):
+        if self.eng.data is None:
+            return
+        self.eng.playing = False
+        self.eng.seek(0)
+        self.upd_play()
+
+    def build(self, parent, path):
+        try:
+            es = list(os.scandir(path))
+        except OSError:
+            return 0
+        dirs = sorted([e for e in es if e.is_dir() and e.name.lower() != 'тексты'], key=lambda e: nat(e.name))
+        files = sorted([e for e in es if e.is_file() and os.path.splitext(e.name)[1].lower() in AUDIO],
+                       key=lambda e: nat(e.name))
+        n = 0
+        for d in dirs:
+            it = QTreeWidgetItem()
+            it.setText(0, d.name)
+            it.setData(0, KIND, 'dir')
+            it.setData(0, PATH, d.path)
+            it.setIcon(0, self.ico_dir)
+            parent.addChild(it)
+            c = self.build(it, d.path)
+            if c == 0:
+                parent.removeChild(it)
+            n += c
+        for f in files:
+            it = QTreeWidgetItem()
+            it.setData(0, KIND, 'track')
+            it.setData(0, PATH, f.path)
+            it.setIcon(0, self.ico_trk)
+            parent.addChild(it)
+            self.items[f.path] = it
+            n += 1
+        return n
+
+    def refresh_item(self, p):
+        it = self.items.get(p)
+        if it:
+            it.setText(0, ('★ ' if p in self.favs else '') + self.name_of(p))
+            it.setForeground(0, QBrush(QColor('#6c667a' if p in self.heard else '#ddd8e6')))
+
+    @staticmethod
+    def name_of(p):
+        s = os.path.splitext(os.path.basename(p))[0]
+        return re.sub(r'^\d{2}\s+(?:[-–—]\s*)?', '', s) or s
+
+    def lyrics_text(self, p):
+        if p not in self.lcache:
+            self.lcache[p] = find_lyrics(p)
+        return self.lcache[p]
+
+    def apply_filter(self):
+        q = self.search.text().strip().lower()
+        fav, lyr = self.btn_favf.isChecked(), self.chk_lyr.isChecked()
+        active = bool(q) or fav
+        root = self.tree.invisibleRootItem()
+
+        def walk(it):
+            if it.data(0, KIND) == 'track':
+                p = it.data(0, PATH)
+                ok = True
+                if q:
+                    rel = os.path.relpath(p, self.root).lower()
+                    ok = q in rel or (lyr and q in self.lyrics_text(p).lower())
+                if fav and p not in self.favs:
+                    ok = False
+                it.setHidden(not ok)
+                return ok
+            any_ = False
+            for i in range(it.childCount()):
+                r = walk(it.child(i))
+                any_ = any_ or r
+            if it is not root:
+                it.setHidden(not any_)
+                if active and any_:
+                    it.setExpanded(True)
+            return any_
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            walk(root)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def siblings(self, item):
+        par = item.parent() or self.tree.invisibleRootItem()
+        return [par.child(i).data(0, PATH) for i in range(par.childCount())
+                if par.child(i).data(0, KIND) == 'track']
+
+    def collect(self, item):
+        if item.data(0, KIND) == 'track':
+            return [item.data(0, PATH)]
+        out = []
+        for i in range(item.childCount()):
+            ch = item.child(i)
+            if not ch.isHidden():
+                out += self.collect(ch)
+        return out
+
+    def on_activate(self, item, col=0):
+        if item.data(0, KIND) == 'track':
+            p = item.data(0, PATH)
+            self.set_playlist(self.siblings(item), p)
+            self.play_path(p)
+
+    def tree_menu(self, pos):
+        it = self.tree.itemAt(pos)
+        if not it:
+            return
+        m = QMenu(self)
+        trk = it.data(0, KIND) == 'track'
+        if trk:
+            a1 = m.addAction('Играть')
+            a2 = m.addAction('Играть следующим')
+            a3 = m.addAction('В очередь')
+            a4 = m.addAction('В избранное / убрать')
+        else:
+            a1 = m.addAction('Играть папку')
+            a2 = m.addAction('Играть папку следующей')
+            a3 = m.addAction('Папку в очередь')
+            a4 = None
+        r = m.exec(self.tree.viewport().mapToGlobal(pos))
+        paths = self.collect(it)
+        if r == a1:
+            if trk:
+                self.on_activate(it)
+            elif paths:
+                self.set_playlist(paths, paths[0])
+                self.play_path(paths[0])
+        elif r == a2:
+            self.queue = paths + self.queue
+            self.refresh_queue()
+        elif r == a3:
+            self.queue += paths
+            self.refresh_queue()
+        elif a4 and r == a4:
+            self.toggle_fav(paths[0])
+
+    # ---------- очередь и порядок
+    def set_playlist(self, paths, start):
+        self.playlist = list(paths)
+        self.rebuild_order(start)
+
+    def rebuild_order(self, cur):
+        n = len(self.playlist)
+        idx = self.playlist.index(cur) if cur in self.playlist else 0
+        if self.shuffle:
+            rest = [i for i in range(n) if i != idx]
+            random.shuffle(rest)
+            self.order, self.opos = ([idx] if n else []) + rest, 0
+        else:
+            self.order, self.opos = list(range(n)), idx
+
+    def sync_pos(self, p):
+        if p in self.playlist:
+            self.opos = self.order.index(self.playlist.index(p))
+
+    def refresh_queue(self):
+        self.qlist.blockSignals(True)
+        self.qlist.clear()
+        for p in self.queue:
+            it = QListWidgetItem(self.name_of(p))
+            it.setData(PATH, p)
+            self.qlist.addItem(it)
+        self.qlist.blockSignals(False)
+
+    def sync_queue(self, *a):
+        self.queue = [self.qlist.item(i).data(PATH) for i in range(self.qlist.count())]
+
+    def queue_menu(self, pos):
+        it = self.qlist.itemAt(pos)
+        if it:
+            m = QMenu(self)
+            a = m.addAction('Убрать из очереди')
+            if m.exec(self.qlist.viewport().mapToGlobal(pos)) == a:
+                self.qlist.takeItem(self.qlist.row(it))
+                self.sync_queue()
+
+    def queue_play(self, it):
+        p = it.data(PATH)
+        self.qlist.takeItem(self.qlist.row(it))
+        self.sync_queue()
+        self.play_path(p)
+
+    def clear_queue(self):
+        self.queue = []
+        self.refresh_queue()
+
+    # ---------- воспроизведение
+    def play_path(self, p, push=True, from_pos=0.0, autoplay=True):
+        if push and self.cur and self.cur != p:
+            self.history = (self.history + [self.cur])[-200:]
+        self.cur = p
+        self.sync_pos(p)
+        self.token += 1
+        self.eng.clear()
+        self.pending = (from_pos, autoplay)
+        self.marked = False
+        self.update_track_ui(p)
+        self.loader.load(self.token, p, self.eng.sr)
+
+    def on_loaded(self, token, arr, err):
+        if token != self.token:
+            return
+        if err or arr is None:
+            self._fails += 1
+            self.statusBar().showMessage(f"{tr('Не удалось открыть: ')}{self.name_of(self.cur)} ({err})", 5000)
+            if self.pending[1] and self._fails < max(3, len(self.playlist)):
+                QTimer.singleShot(400, lambda: self.next_track(auto=True))
+            return
+        self._fails = 0
+        self.eng.set_data(arr)
+        if self.pending[0] > 0:
+            self.eng.seek(self.pending[0])
+        self.eng.playing = self.pending[1]
+        self.upd_play()
+
+    @staticmethod
+    def clean_meta(title, artist, album):
+        norm = lambda s: re.sub(r'\s+', ' ', (s or '').strip()).casefold()
+        base = lambda s: norm(re.sub(r'\s*[\(\[].*?[\)\]]', '', s or ''))
+        title, artist, album = (title or '').strip(), (artist or '').strip(), (album or '').strip()
+
+        if artist and title:
+            pat = re.escape(artist)
+            m = (re.match(rf'^{pat}\s*[-–—:|·/\\]\s*(.+)$', title, re.IGNORECASE)
+                 or re.match(rf'^(.+?)\s*[-–—:|·/\\]\s*{pat}$', title, re.IGNORECASE))
+            if m and m.group(1).strip():
+                title = m.group(1).strip()
+            else:
+                parts = re.split(r'\s+[-–—|·]\s+', title)
+                rest = [x for x in parts if norm(x) != norm(artist)]
+                if rest and len(rest) < len(parts):
+                    title = ' - '.join(rest).strip()
+
+        t_norm, t_base = norm(title), base(title)
+        t_parts = {norm(x) for x in re.split(r'\s+[-–—|·]\s+', title) if norm(x)}
+        t_parts |= {base(x) for x in re.split(r'\s+[-–—|·]\s+', title) if base(x)}
+
+        sub_parts, seen = [], set()
+        for raw in (artist, album):
+            if not raw:
+                continue
+            chunks = re.split(r'\s+[-–—|·]\s+', raw)
+            kept = []
+            for ch in chunks:
+                cn, cb = norm(ch), base(ch)
+                if not cn or cn in seen or (cb and cb in seen):
+                    continue
+                if cn == t_norm or cn in t_parts or (cb and (cb == t_base or cb in t_parts)):
+                    continue
+                kept.append(ch.strip())
+                seen.add(cn)
+                if cb:
+                    seen.add(cb)
+            if kept:
+                sub_parts.append(' - '.join(kept) if len(kept) < len(chunks) else raw)
+        return title, ' · '.join(sub_parts)
+
+    def update_track_ui(self, p):
+        artist, emb = read_meta(p)
+        album = os.path.basename(os.path.dirname(p))
+        title, sub = self.clean_meta(self.name_of(p), artist, album)
+        self.lbl_title.setText(title)
+        self.lbl_sub.setText(sub)
+        pm = QPixmap()
+        if emb:
+            pm.loadFromData(emb)
+        if pm.isNull():
+            cf = find_cover_file(p)
+            if cf:
+                pm = QPixmap(cf)
+        self.cover_pix = pm if not pm.isNull() else placeholder()
+        self.update_cover()
+        self.lyrics.set_text(self.lyrics_text(p))
+        self.upd_fav()
+        self.setWindowTitle(f'{title} — PhMP3')
+        it = self.items.get(p)
+        if it:
+            self.tree.setCurrentItem(it)
+            self.tree.scrollToItem(it)
+
+    def update_cover(self):
+        s = max(100, min(self.cover.width(), self.cover.height()) - 10)
+        self.cover.setPixmap(rounded(self.cover_pix, s))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.cover_pix and not self.is_imm():
+            self.update_cover()
+
+    def toggle_play(self):
+        if self.eng.data is None:
+            return
+        if self.eng.ended or self.eng.pos >= len(self.eng.data):
+            self.eng.seek(0)
+        self.eng.playing = not self.eng.playing
+        self.upd_play()
+
+    def upd_play(self):
+        self.b_play.setIcon(make_icon('pause' if self.eng.playing else 'play', '#08070b'))
+
+    def next_track(self, auto=False):
+        if self.queue:
+            p = self.queue.pop(0)
+            self.refresh_queue()
+            self.play_path(p)
+            return
+        if not self.playlist:
+            return
+        if auto and self.repeat == 1:
+            self.play_path(self.cur, push=False)
+            return
+        if self.opos + 1 < len(self.order):
+            self.opos += 1
+        elif self.repeat == 2:
+            if self.shuffle:
+                random.shuffle(self.order)
+            self.opos = 0
+        else:
+            if auto:
+                self.eng.playing = False
+                self.eng.seek(0)
+                self.upd_play()
+            return
+        self.play_path(self.playlist[self.order[self.opos]])
+
+    def prev_track(self):
+        if self.eng.position() > 3 or not self.history:
+            self.eng.seek(0)
+            return
+        p = self.history.pop()
+        self.play_path(p, push=False)
+
+    def seek_rel(self, d):
+        if self.eng.data is not None:
+            self.eng.seek(self.eng.position() + d)
+
+    def seek_release(self):
+        d = self.eng.duration()
+        if d > 0:
+            self.eng.seek(self.seek.value() / 1000 * d)
+        self.dragging = False
+
+    def toggle_shuffle(self):
+        self.shuffle = self.b_shuf.isChecked()
+        if self.playlist:
+            self.rebuild_order(self.cur)
+
+    def toggle_repeat(self):
+        self.repeat = (self.repeat + 1) % 3
+        self.upd_repeat()
+
+    def upd_repeat(self):
+        self.b_rep.setIcon(make_icon('repeat1' if self.repeat == 1 else 'repeat', '#e0dce8'))
+        self.b_rep.setChecked(self.repeat > 0)
+        self.b_rep.setToolTip(['Повтор: выкл', 'Повтор: трек', 'Повтор: альбом / список'][self.repeat] + ' (Ctrl+R)')
+
+    # ---------- избранное и прослушано
+    def toggle_fav(self, p=None):
+        p = p if isinstance(p, str) else self.cur
+        if not p:
+            return
+        self.favs.symmetric_difference_update({p})
+        self.refresh_item(p)
+        self.upd_fav()
+        if self.btn_favf.isChecked():
+            self.apply_filter()
+
+    def upd_fav(self):
+        f = bool(self.cur) and self.cur in self.favs
+        self.b_fav.setIcon(make_icon('heart_fill' if f else 'heart', '#a88ed9' if f else '#e0dce8'))
+
+    def mark_heard(self, p):
+        if p and p not in self.heard:
+            self.heard.add(p)
+            self.refresh_item(p)
+
+    # ---------- таймер
+    def tick(self):
+        if self.eng.playing and not self.eng.stream_alive():
+            now = time.monotonic()
+            if now - self._audio_try > 2.0:
+                self._audio_try = now
+                ok = self.eng.open_stream()
+                self.statusBar().showMessage(
+                    tr('Звуковое устройство восстановлено') if ok else tr('Нет доступа к звуковому устройству'), 3000)
+        if self.eng.ended:
+            self.eng.ended = False
+            self.mark_heard(self.cur)
+            self.next_track(auto=True)
+            self.upd_play()
+        d, pos = self.eng.duration(), self.eng.position()
+        if d > 0:
+            if not self.is_imm():
+                if not self.dragging:
+                    self.seek.setValue(int(pos / d * 1000))
+                    self.t_cur.setText(fmt(pos))
+                else:
+                    self.t_cur.setText(fmt(self.seek.value() / 1000 * d))
+                self.t_tot.setText(fmt(d))
+            if not self.is_imm() or self.float_dlg:
+                self.lyrics.sync(pos, d)
+            if not self.marked and pos > d * 0.5:
+                self.marked = True
+                self.mark_heard(self.cur)
+        self.poll_media_keys()
+
+    def _media_action(self, name, fn):
+        now = time.monotonic()
+        if now - self._media_ts.get(name, 0.0) < 0.16:
+            return
+        self._media_ts[name] = now
+        fn()
+
+    def poll_media_keys(self):
+        if sys.platform != 'win32':
+            return
+        import ctypes
+        user32 = ctypes.windll.user32
+        for vk, name, fn in (
+            (0xB3, 'play', self.toggle_play),
+            (0xB0, 'next', lambda: self.next_track()),
+            (0xB1, 'prev', self.prev_track),
+            (0xB2, 'stop', self.stop_track),
+        ):
+            st = user32.GetAsyncKeyState(vk)
+            down = bool(st & 0x8000)
+            tapped = bool(st & 0x0001)
+            if (down or tapped) and not self.keys.get(vk):
+                self._media_action(name, fn)
+            self.keys[vk] = down
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == 'win32' and eventType in (b'windows_generic_MSG', b'windows_dispatcher_MSG'):
+            try:
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0319:  # WM_APPCOMMAND
+                    cmd = (msg.lParam >> 16) & 0x0FFF
+                    if cmd == 14:  # MEDIA_PLAY_PAUSE
+                        self._media_action('play', self.toggle_play)
+                        return True, 1
+                    elif cmd == 46:  # MEDIA_PLAY
+                        if not self.eng.playing:
+                            self._media_action('play', self.toggle_play)
+                        return True, 1
+                    elif cmd == 47:  # MEDIA_PAUSE
+                        if self.eng.playing:
+                            self._media_action('play', self.toggle_play)
+                        return True, 1
+                    elif cmd == 13:  # MEDIA_STOP
+                        self._media_action('stop', self.stop_track)
+                        return True, 1
+                    elif cmd == 11:  # MEDIA_NEXTTRACK
+                        self._media_action('next', lambda: self.next_track())
+                        return True, 1
+                    elif cmd == 12:  # MEDIA_PREVIOUSTRACK
+                        self._media_action('prev', self.prev_track)
+                        return True, 1
+                    elif cmd == 1 and self.is_imm():  # BROWSER_BACKWARD
+                        self._media_action('back', self._mouse_back)
+                        return True, 1
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _mouse_back(self):
+        if self.imm.search.isVisible() and self.imm.search.t > 0.05:
+            self.imm.search.close_()
+        else:
+            self.imm.back()
+
+    def eventFilter(self, obj, e):
+        et = e.type()
+        if et == QEvent.MouseButtonPress and e.button() == Qt.BackButton:
+            if isinstance(obj, QWidget) and obj.window() is self and self.is_imm():
+                self._media_action('back', self._mouse_back)
+                return True
+        elif et == QEvent.KeyPress:
+            k = e.key()
+            if k == Qt.Key_MediaTogglePlayPause:
+                self._media_action('play', self.toggle_play)
+                return True
+            elif k == Qt.Key_MediaPlay:
+                if not self.eng.playing:
+                    self._media_action('play', self.toggle_play)
+                return True
+            elif k == Qt.Key_MediaPause:
+                if self.eng.playing:
+                    self._media_action('play', self.toggle_play)
+                return True
+            elif k == Qt.Key_MediaStop:
+                self._media_action('stop', self.stop_track)
+                return True
+            elif k == Qt.Key_MediaNext:
+                self._media_action('next', lambda: self.next_track())
+                return True
+            elif k == Qt.Key_MediaPrevious:
+                self._media_action('prev', self.prev_track)
+                return True
+            elif k == Qt.Key_Back and self.isActiveWindow() and self.is_imm():
+                self._media_action('back', self._mouse_back)
+                return True
+            elif (e.modifiers() & Qt.ControlModifier) and isinstance(obj, QWidget) and obj.window() is self:
+                if k in (Qt.Key_Plus, Qt.Key_Equal):
+                    self.zoom_shelf(0.1)
+                    return True
+                elif k == Qt.Key_Minus:
+                    self.zoom_shelf(-0.1)
+                    return True
+                elif k == Qt.Key_0:
+                    self.zoom_shelf(0)
+                    return True
+        return super().eventFilter(obj, e)
+
+    # ---------- память положения окна (развёрнутое и Snap Layouts)
+    def _win_rect_info(self):
+        if sys.platform != 'win32':
+            return None
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD),
+                ('rcMonitor', wintypes.RECT),
+                ('rcWork', wintypes.RECT),
+                ('dwFlags', wintypes.DWORD),
+            ]
+
+        class WINDOWPLACEMENT(ctypes.Structure):
+            _fields_ = [
+                ('length', wintypes.UINT),
+                ('flags', wintypes.UINT),
+                ('showCmd', wintypes.UINT),
+                ('ptMinPosition', wintypes.POINT),
+                ('ptMaxPosition', wintypes.POINT),
+                ('rcNormalPosition', wintypes.RECT),
+            ]
+
+        user32 = ctypes.windll.user32
+        hwnd = int(self.winId())
+        rc = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return None
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            return None
+        vis = wintypes.RECT(rc.left, rc.top, rc.right, rc.bottom)
+        try:
+            dwmapi = ctypes.windll.dwmapi
+            tmp = wintypes.RECT()
+            if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(tmp), ctypes.sizeof(tmp)) == 0:
+                vis = tmp
+        except Exception:
+            pass
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+        hpri = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY
+        mip = MONITORINFO()
+        mip.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(hpri, ctypes.byref(mip))
+        ox = mip.rcWork.left - mip.rcMonitor.left
+        oy = mip.rcWork.top - mip.rcMonitor.top
+        cur = [rc.left, rc.top, rc.right, rc.bottom]
+        vis_r = [vis.left, vis.top, vis.right, vis.bottom]
+        norm = [
+            wp.rcNormalPosition.left + ox,
+            wp.rcNormalPosition.top + oy,
+            wp.rcNormalPosition.right + ox,
+            wp.rcNormalPosition.bottom + oy,
+        ]
+        work = [mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom]
+        return cur, vis_r, norm, work, wp.showCmd
+
+    def _capture_win_pos(self):
+        if self.mini or self.isFullScreen():
+            return self._win_pos
+        info = self._win_rect_info()
+        if info is not None:
+            cur, vis_r, norm, work, show_cmd = info
+            if self.isMaximized() or show_cmd == 3:  # SW_SHOWMAXIMIZED
+                self._win_pos = {'mode': 'max', 'work': work}
+                return self._win_pos
+            edges = sum(abs(vis_r[i] - work[i]) <= 12 for i in range(4))
+            snapped = any(abs(a - b) > 4 for a, b in zip(cur, norm)) and edges >= 2
+            if not snapped and self._restored_snap:
+                snapped = all(abs(a - b) <= 8 for a, b in zip(cur, self._restored_snap))
+            if snapped:
+                self._win_pos = {'mode': 'snap', 'rect': cur}
+            return self._win_pos
+        if self.isMaximized():
+            g = self.screen().availableGeometry()
+            self._win_pos = {'mode': 'max', 'work': [g.left(), g.top(), g.right(), g.bottom()]}
+        return self._win_pos
+
+    def show_restored(self):
+        wp = self._win_pos
+        if not isinstance(wp, dict) or sys.platform != 'win32':
+            if isinstance(wp, dict) and wp.get('mode') == 'max':
+                self.showMaximized()
+            else:
+                self.show()
+            return
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        mode = wp.get('mode')
+        if mode == 'max' and len(wp.get('work', [])) == 4:
+            wl, wt, wr, wb = [int(v) for v in wp['work']]
+            rc = wintypes.RECT(wl, wt, wr, wb)
+            if user32.MonitorFromRect(ctypes.byref(rc), 0):
+                self.show()
+                hwnd = int(self.winId())
+                w = min(1300, max(600, wr - wl - 120))
+                h = min(800, max(400, wb - wt - 120))
+                x = wl + max(0, (wr - wl - w) // 2)
+                y = wt + max(0, (wb - wt - h) // 2)
+                user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004)
+                QTimer.singleShot(0, self.showMaximized)
+                return
+            self.showMaximized()
+            return
+        if mode == 'snap' and len(wp.get('rect', [])) == 4:
+            l, t, r, b = [int(v) for v in wp['rect']]
+            rc = wintypes.RECT(l, t, r, b)
+            if r - l >= 300 and b - t >= 200 and user32.MonitorFromRect(ctypes.byref(rc), 0):
+                self._restored_snap = [l, t, r, b]
+                self.show()
+                hwnd = int(self.winId())
+                def _apply():
+                    user32.SetWindowPos(hwnd, 0, l, t, r - l, b - t, 0x0004)
+                _apply()
+                QTimer.singleShot(0, _apply)
+                return
+        self.show()
+
+    # ---------- текст в отдельном окне
+    def toggle_popout(self):
+        if self.float_dlg:
+            self.float_dlg.close()
+            return
+        self.tabs.removeTab(self.tabs.indexOf(self.lyrics))
+        dlg = FloatDialog(self)
+        dlg.setWindowTitle('Текст — PhMP3')
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(self.lyrics)
+        dlg.closed.connect(self.dock_lyrics)
+        dlg.resize(440, 640)
+        self.lyrics.b_pop.setText('Вернуть в окно')
+        dlg.show()
+        self.float_dlg = dlg
+
+    def dock_lyrics(self):
+        self.float_dlg = None
+        self.lyrics.b_pop.setText('Отдельное окно')
+        self.tabs.insertTab(0, self.lyrics, 'Текст')
+        self.tabs.setCurrentIndex(0)
+
+    # ---------- мини-режим
+    def toggle_mini(self):
+        self.mini = not self.mini
+        if self.mini:
+            self.geo = self.saveGeometry()
+            self.left.hide()
+            self.right.hide()
+            for w in self.extra:
+                w.hide()
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            self.show()
+            self.resize(400, 560)
+        else:
+            self.left.show()
+            self.right.show()
+            for w in self.extra:
+                w.show()
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+            self.show()
+            self.restoreGeometry(self.geo)
+        self.update_cover()
+
+    def show_help(self):
+        QMessageBox.information(self, tr('Горячие клавиши'), tr(i18n.HELP_RU))
+
+    def audio_warning(self):
+        QMessageBox.warning(self, 'PhMP3',
+                            tr('Не удалось открыть звуковое устройство. Проверь, что оно подключено — '
+                               'плеер будет пробовать снова.') + '\n\n' + self.eng.audio_error)
+
+    # ---------- язык
+    def change_language(self, code):
+        if code not in ('en', 'ru') or code == i18n.LANG:
+            return
+        i18n.LANG = code
+        self._restart = True
+        self.close()  # closeEvent сохранит состояние; после выхода программа запустится заново
+
+    # ---------- показать файл в проводнике (двойной клик по названию трека)
+    def reveal_current(self):
+        p = self.cur
+        if not p:
+            return
+        if not os.path.exists(p):
+            self.statusBar().showMessage(tr('Файл не найден: ') + os.path.basename(p), 5000)
+            return
+        p = os.path.normpath(p)
+        try:
+            if sys.platform == 'win32':
+                subprocess.Popen(f'explorer /select,"{p}"')
+            elif sys.platform == 'darwin':
+                subprocess.Popen(['open', '-R', p])
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p)))
+        except Exception:
+            self.statusBar().showMessage(tr('Не удалось открыть папку'), 5000)
+
+    # ---------- открыть файлы / папку (перетаскивание, «Открыть с помощью», второй запуск)
+    def open_paths(self, paths):
+        files, dirs = [], []
+        for a in paths:
+            a = os.path.normpath(a)
+            if os.path.isdir(a):
+                dirs.append(a)
+            elif os.path.isfile(a) and os.path.splitext(a)[1].lower() in AUDIO:
+                files.append(a)
+        if dirs:
+            self.load_root(dirs[0])
+            return
+        if not files:
+            if paths:
+                self.statusBar().showMessage(tr('Неподдерживаемый файл'), 5000)
+            return
+        first = files[0]
+        key = os.path.normcase(first)
+        known = next((k for k in self.items if os.path.normcase(k) == key), None)
+        if known and len(files) == 1:
+            self.set_playlist(self.siblings(self.items[known]), known)
+            self.play_path(known)
+        else:
+            self.set_playlist(files, first)
+            self.play_path(first)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.open_paths(paths)
+
+    def bring_to_front(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def start_server(self):
+        QLocalServer.removeServer(SINGLE_NAME)
+        self.single = QLocalServer(self)
+        self.single.newConnection.connect(self._on_instance)
+        self.single.listen(SINGLE_NAME)
+
+    def _on_instance(self):
+        sock = self.single.nextPendingConnection()
+        if sock is None:
+            return
+
+        def read():
+            try:
+                paths = json.loads(bytes(sock.readAll()).decode('utf-8'))
+            except Exception:
+                paths = []
+            sock.disconnectFromServer()
+            self.bring_to_front()
+            if paths:
+                self.open_paths(paths)
+        sock.readyRead.connect(read)
+        if sock.bytesAvailable():
+            read()
+
+
+def forward_to_running(paths):
+    """Если плеер уже запущен — отправляет ему файлы и возвращает True."""
+    sock = QLocalSocket()
+    sock.connectToServer(SINGLE_NAME)
+    if not sock.waitForConnected(300):
+        return False
+    sock.write(json.dumps(paths).encode('utf-8'))
+    sock.flush()
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
+
+
+if __name__ == '__main__':
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('PhMP3.App')
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+    def _log_exc(t, v, tb):
+        import traceback
+        try:
+            os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+            with open(LOG_FILE, 'a', encoding='utf-8') as lf:
+                lf.write(time.strftime('%Y-%m-%d %H:%M:%S\n') + ''.join(traceback.format_exception(t, v, tb)) + '\n')
+        except OSError:
+            pass
+        sys.__excepthook__(t, v, tb)
+    sys.excepthook = _log_exc
+    try:  # дробный масштаб Windows (125 % / 150 %) без округления
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    except Exception:
+        pass
+    open_args = [os.path.abspath(a) for a in sys.argv[1:] if os.path.exists(a)]
+    app = QApplication(sys.argv)
+    if forward_to_running(open_args):
+        sys.exit(0)
+    app.setWindowIcon(QIcon(resource('assets/icon.png')))
+    app.setStyleSheet(QSS)
+    w = Main()
+    w.start_server()
+    w.show_restored()
+    if open_args:
+        QTimer.singleShot(300, lambda: w.open_paths(open_args))
+    code = app.exec()
+    if w._restart:
+        try:
+            subprocess.Popen([sys.executable, sys.argv[0]])
+        except Exception:
+            pass
+    sys.exit(code)
