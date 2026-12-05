@@ -1764,6 +1764,8 @@ class PlayerPage(QWidget):
         super().__init__(v)
         self.v = v
         self._cover_rect = QRectF()
+        self._scratch = False
+        self._scratch_ang = 0.0
         self._cache = {}
         self._glow = None
         self._glow_key = None
@@ -1776,9 +1778,34 @@ class PlayerPage(QWidget):
         self._cos, self._sin = np.cos(ang), np.sin(ang)
         self._band = np.array([i if i < 48 else n - 1 - i for i in range(n)])
 
+    def _angle_at(self, pos):
+        cx, cy, _, _, _ = self.params()
+        return math.degrees(math.atan2(pos.y() - cy, pos.x() - cx))
+
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and self._cover_rect.contains(e.position()):
-            self.v.set_vinyl(not self.v.vinyl)
+        if (e.button() == Qt.LeftButton and self.v.vinyl
+                and self.v.main.eng.data is not None and self._cover_rect.contains(e.position())):
+            self._scratch = True
+            self._scratch_ang = self._angle_at(e.position())
+            self.v.main.eng.start_scratch()
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        if self._scratch:
+            cx, cy, _, _, _ = self.params()
+            if math.hypot(e.position().x() - cx, e.position().y() - cy) < 18.0:
+                return
+            ang = self._angle_at(e.position())
+            da = (ang - self._scratch_ang + 180.0) % 360.0 - 180.0
+            self._scratch_ang = ang
+            da = max(-70.0, min(70.0, da))
+            self.v.main.eng.move_scratch(da / 280.0)
+
+    def mouseReleaseEvent(self, e):
+        if self._scratch and e.button() == Qt.LeftButton:
+            self._scratch = False
+            self.v.main.eng.end_scratch()
+            self.unsetCursor()
 
     def wheelEvent(self, e):
         m = self.v.main
@@ -3785,15 +3812,19 @@ class ImmersiveView(QWidget):
             self._hz_t = 0.0
             self._refresh_hz()
         playing = e.playing
-        audible = playing or e.rate > 0.004
+        audible = playing or e.scratching or abs(e.rate) > 0.004
         player_vis = self.player.isVisible()
         if player_vis:
             self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
-            if self.vinyl and e.vinyl_brake:
+            if e.scratching:
                 self.spin = 140.0 * e.rate
+                self.angle = (self.angle + self.spin * dt) % 360
+            elif self.vinyl and e.vinyl_brake:
+                self.spin = 140.0 * e.rate
+                self.angle = (self.angle + self.spin * dt) % 360
             else:
                 self.spin += ((140.0 if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
-            self.angle = (self.angle + self.spin * dt) % 360
+                self.angle = (self.angle + self.spin * dt) % 360
         now = time.perf_counter()
         pos = QCursor.pos()
         if pos != self._last_mouse:

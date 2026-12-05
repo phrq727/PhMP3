@@ -112,6 +112,8 @@ class Engine:
         self.vinyl_brake = False
         self.brake_down = 2.5
         self.brake_up = 12.0
+        self.scratching = False
+        self.scratch_pos = 0.0
         self.tap = None
         self.volume = 0.8
         self.eq_on = False
@@ -173,44 +175,91 @@ class Engine:
                 out.fill(0)
                 return
 
-            target = 1.0 if self.playing else 0.0
-            if not self.vinyl_brake:
-                self.rate = target
-
-            if self.rate <= 0.004 and target == 0.0:
-                self.rate = 0.0
-                out.fill(0)
-                return
-
             buf = np.zeros((frames, 2), np.float64)
             total = len(d)
 
-            if self.playing and (self.rate >= 0.999 or self.brake_up <= 0):
-                self.rate = 1.0
-                p = int(self.pos)
-                chunk = d[p:p + frames]
-                n = len(chunk)
-                if n:
-                    buf[:n] = chunk * (1.0 / 32768.0)
-                self.pos = float(p + n)
-                if n < frames:
-                    self.playing = False
-                    self.ended = True
-                    self.rate = 0.0
+            if self.scratching:
+                tau = 0.14 * self.sr
+                diff = self.scratch_pos - self.pos
+                target_rate = 4.4 * np.tanh((diff / tau) / 4.4)
+                next_rate = self.rate + (target_rate - self.rate) * 0.65
+                if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
+                    next_rate = 0.0
+                rates = np.linspace(self.rate, next_rate, frames, dtype=np.float64)
+                positions = np.clip(self.pos + np.cumsum(rates) - rates, 0.0, total - 1.0001)
+                idx = positions.astype(np.int64)
+                frac = (positions - idx)[:, None]
+                s0 = d[idx].astype(np.float64)
+                s1 = d[idx + 1].astype(np.float64)
+                samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
+                env = np.clip(np.abs(rates) / 0.06, 0.0, 1.0)
+                samples *= (env * env)[:, None]
+                buf[:] = samples
+                self.pos = float(np.clip(self.pos + float(np.sum(rates)), 0.0, total - 1.0001))
+                self.rate = float(next_rate)
             else:
-                steps = np.arange(frames, dtype=np.float64)
-                if target == 0.0:
-                    decay = np.exp(-self.brake_down / self.sr)
-                    rates = self.rate * (decay ** steps)
-                    next_rate = self.rate * (decay ** frames)
-                    if next_rate < 0.004:
-                        next_rate = 0.0
+                target = 1.0 if self.playing else 0.0
+                if not self.vinyl_brake:
+                    self.rate = target
+
+                if self.rate <= 0.004 and target == 0.0:
+                    self.rate = 0.0
+                    out.fill(0)
+                    return
+
+                if self.playing and (self.rate >= 0.999 or self.brake_up <= 0):
+                    self.rate = 1.0
+                    p = int(self.pos)
+                    chunk = d[p:p + frames]
+                    n = len(chunk)
+                    if n:
+                        buf[:n] = chunk * (1.0 / 32768.0)
+                    self.pos = float(p + n)
+                    if n < frames:
+                        self.playing = False
+                        self.ended = True
+                        self.rate = 0.0
                 else:
-                    decay = np.exp(-self.brake_up / self.sr)
-                    rates = 1.0 - (1.0 - self.rate) * (decay ** steps)
-                    next_rate = 1.0 - (1.0 - self.rate) * (decay ** frames)
-                    if next_rate > 0.999:
-                        next_rate = 1.0
+                    steps = np.arange(frames, dtype=np.float64)
+                    if target == 0.0:
+                        decay = np.exp(-self.brake_down / self.sr)
+                        rates = self.rate * (decay ** steps)
+                        next_rate = self.rate * (decay ** frames)
+                        if next_rate < 0.004:
+                            next_rate = 0.0
+                    else:
+                        decay = np.exp(-self.brake_up / self.sr)
+                        rates = 1.0 - (1.0 - self.rate) * (decay ** steps)
+                        next_rate = 1.0 - (1.0 - self.rate) * (decay ** frames)
+                        if next_rate > 0.999:
+                            next_rate = 1.0
+
+                    offsets = np.cumsum(rates) - rates
+                    positions = self.pos + offsets
+                    valid = positions < (total - 1)
+                    n = int(np.count_nonzero(valid))
+
+                    if n > 0:
+                        pos_v = positions[:n]
+                        idx = pos_v.astype(np.int64)
+                        frac = (pos_v - idx)[:, None]
+                        s0 = d[idx].astype(np.float64)
+                        s1 = d[idx + 1].astype(np.float64)
+                        samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
+                        if target == 0.0:
+                            samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
+                        buf[:n] = samples
+
+                    self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
+                    self.rate = next_rate
+
+                    if n < frames:
+                        if self.playing:
+                            self.playing = False
+                            self.ended = True
+                        self.rate = 0.0
+
+            if self.eq_on:
 
                 offsets = np.cumsum(rates) - rates
                 positions = self.pos + offsets
@@ -244,11 +293,31 @@ class Engine:
             np.clip(buf, -1, 1, out=buf)
             out[:] = buf
 
+    def start_scratch(self):
+        with self.lock:
+            if self.data is None:
+                return
+            self.scratching = True
+            self.scratch_pos = float(self.pos)
+            self.ended = False
+
+    def move_scratch(self, sec_delta):
+        with self.lock:
+            if self.data is not None and self.scratching:
+                self.scratch_pos = max(0.0, min(float(len(self.data) - 2), self.scratch_pos + sec_delta * self.sr))
+
+    def end_scratch(self):
+        with self.lock:
+            self.scratching = False
+            self.rate = max(0.0, min(1.5, self.rate))
+
     def set_data(self, arr):
         with self.lock:
             self.data = arr
             self.pos = 0.0
             self.rate = 0.0
+            self.scratching = False
+            self.scratch_pos = 0.0
             self.zi = np.zeros((10, 2, 2))
             self.playing = False
             self.ended = False
