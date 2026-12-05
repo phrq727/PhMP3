@@ -2974,6 +2974,7 @@ class ImmersiveView(QWidget):
         self.view_mode = 'library'  # 'library' | 'favs' | 'player' | 'settings'
         self.spec = Spectrum()
         self.vinyl = bool(main.st.get('vinyl', False))
+        main.eng.vinyl_brake = self.vinyl
         self.grunge = bool(main.st.get('grunge', True))
         self.vin = 1.0 if self.vinyl else 0.0
         self.angle = self.spin = 0.0
@@ -3529,6 +3530,7 @@ class ImmersiveView(QWidget):
 
     def set_vinyl(self, on):
         self.vinyl = bool(on)
+        self.main.eng.vinyl_brake = self.vinyl
         self.settings.sync()
         animate(self, 'vin', self.vin, 1.0 if self.vinyl else 0.0, 620, QEasingCurve.InOutCubic,
                 on_value=self._set_vin)
@@ -3783,10 +3785,14 @@ class ImmersiveView(QWidget):
             self._hz_t = 0.0
             self._refresh_hz()
         playing = e.playing
+        audible = playing or e.rate > 0.004
         player_vis = self.player.isVisible()
         if player_vis:
-            self.spec.update(e.data, int(e.pos) - self._latency, e.sr, playing, dt)
-            self.spin += ((140.0 if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
+            self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
+            if self.vinyl and e.vinyl_brake:
+                self.spin = 140.0 * e.rate
+            else:
+                self.spin += ((140.0 if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
             self.angle = (self.angle + self.spin * dt) % 360
         now = time.perf_counter()
         pos = QCursor.pos()
@@ -3820,7 +3826,7 @@ class ImmersiveView(QWidget):
             self._last_tot_s = tot_s
             tb.t_tot.setText(self.lib.fmt(tot_s))
         scrolling = self.shelf.isVisible() and self.shelf.step_scroll(dt)
-        active = player_vis and (playing or float(self.spec.v.max()) > 0.01 or abs(self.spin) > 0.5)
+        active = player_vis and (audible or float(self.spec.v.max()) > 0.01 or abs(self.spin) > 0.5)
         if active and not moving:
             self.player.update(self.player.ring_rect())
         if self.show_fps:

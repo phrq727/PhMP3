@@ -105,9 +105,13 @@ class Engine:
         except Exception:
             self.sr = 44100
         self.data = None
-        self.pos = 0
+        self.pos = 0.0
         self.playing = False
         self.ended = False
+        self.rate = 0.0
+        self.vinyl_brake = False
+        self.brake_down = 2.5
+        self.brake_up = 12.0
         self.tap = None
         self.volume = 0.8
         self.eq_on = False
@@ -164,30 +168,87 @@ class Engine:
     def _cb(self, out, frames, t, status):
         with self.lock:
             d = self.data
-            if d is None or not self.playing:
+            if d is None:
+                self.rate = 0.0
                 out.fill(0)
                 return
-            p = self.pos
-            chunk = d[p:p + frames]
-            n = len(chunk)
+
+            target = 1.0 if self.playing else 0.0
+            if not self.vinyl_brake:
+                self.rate = target
+
+            if self.rate <= 0.004 and target == 0.0:
+                self.rate = 0.0
+                out.fill(0)
+                return
+
             buf = np.zeros((frames, 2), np.float64)
-            if n:
-                buf[:n] = chunk * (1 / 32768)
+            total = len(d)
+
+            if self.playing and (self.rate >= 0.999 or self.brake_up <= 0):
+                self.rate = 1.0
+                p = int(self.pos)
+                chunk = d[p:p + frames]
+                n = len(chunk)
+                if n:
+                    buf[:n] = chunk * (1.0 / 32768.0)
+                self.pos = float(p + n)
+                if n < frames:
+                    self.playing = False
+                    self.ended = True
+                    self.rate = 0.0
+            else:
+                steps = np.arange(frames, dtype=np.float64)
+                if target == 0.0:
+                    decay = np.exp(-self.brake_down / self.sr)
+                    rates = self.rate * (decay ** steps)
+                    next_rate = self.rate * (decay ** frames)
+                    if next_rate < 0.004:
+                        next_rate = 0.0
+                else:
+                    decay = np.exp(-self.brake_up / self.sr)
+                    rates = 1.0 - (1.0 - self.rate) * (decay ** steps)
+                    next_rate = 1.0 - (1.0 - self.rate) * (decay ** frames)
+                    if next_rate > 0.999:
+                        next_rate = 1.0
+
+                offsets = np.cumsum(rates) - rates
+                positions = self.pos + offsets
+                valid = positions < (total - 1)
+                n = int(np.count_nonzero(valid))
+
+                if n > 0:
+                    pos_v = positions[:n]
+                    idx = pos_v.astype(np.int64)
+                    frac = (pos_v - idx)[:, None]
+                    s0 = d[idx].astype(np.float64)
+                    s1 = d[idx + 1].astype(np.float64)
+                    samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
+                    if target == 0.0:
+                        samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
+                    buf[:n] = samples
+
+                self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
+                self.rate = next_rate
+
+                if n < frames:
+                    if self.playing:
+                        self.playing = False
+                        self.ended = True
+                    self.rate = 0.0
+
             if self.eq_on:
                 buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
                 buf *= self.pre
             buf *= self.volume
             np.clip(buf, -1, 1, out=buf)
             out[:] = buf
-            self.pos = p + n
-            if n < frames:
-                self.playing = False
-                self.ended = True
 
     def set_data(self, arr):
         with self.lock:
             self.data = arr
-            self.pos = 0
+            self.pos = 0.0
+            self.rate = 0.0
             self.zi = np.zeros((10, 2, 2))
             self.playing = False
             self.ended = False
@@ -198,9 +259,11 @@ class Engine:
     def seek(self, sec):
         with self.lock:
             if self.data is not None:
-                self.pos = max(0, min(int(sec * self.sr), len(self.data)))
+                self.pos = float(max(0, min(int(sec * self.sr), len(self.data))))
                 self.ended = False
                 self.zi = np.zeros((10, 2, 2))
+                if not self.playing:
+                    self.rate = 0.0
 
     def position(self):
         return self.pos / self.sr
@@ -869,6 +932,7 @@ class Main(QMainWindow):
         if self.eng.data is None:
             return
         self.eng.playing = False
+        self.eng.rate = 0.0
         self.eng.seek(0)
         self.upd_play()
 
@@ -1081,6 +1145,8 @@ class Main(QMainWindow):
         if self.pending[0] > 0:
             self.eng.seek(self.pending[0])
         self.eng.playing = self.pending[1]
+        if self.eng.playing:
+            self.eng.rate = 1.0
         self.upd_play()
 
     @staticmethod
