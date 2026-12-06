@@ -118,7 +118,24 @@ EN = {
     'Звуковое устройство восстановлено': 'Audio device restored',
     'Нет доступа к звуковому устройству': 'Cannot access the audio device',
     'Не удалось открыть звуковое устройство. Проверь, что оно подключено — плеер будет пробовать снова.':
-        'Could not open the audio device. Check that it is connected — the player will keep trying.',
+    'Could not open the audio device. Check that it is connected — the player will keep trying.',
+    'Вы можете вставить текст': 'You can paste lyrics',
+    'Править текст': 'Edit lyrics',
+    'Редактирование текста': 'Editing lyrics',
+    'Вставь текст песни сюда…': 'Paste the lyrics here…',
+    'Вставить из буфера': 'Paste from clipboard',
+    'Искать в интернете': 'Search the web',
+    'Отмена': 'Cancel',
+    'Сохранить (Ctrl+S)': 'Save (Ctrl+S)',
+    'текст песни': 'lyrics',
+    'Не сохранять изменения?': 'Discard changes?',
+    'Есть несохранённые правки. Выйти без сохранения?': 'You have unsaved changes. Leave without saving?',
+    'Выйти без сохранения': 'Discard',
+    'Продолжить правку': 'Keep editing',
+    'Текст сохранён': 'Lyrics saved',
+    'Текст удалён': 'Lyrics deleted',
+    'Не удалось сохранить текст: ': 'Could not save lyrics: ',
+    
     HELP_RU: (
         'Space — play / pause\nCtrl+← / Ctrl+→ — previous / next\n'
         'Shift+← / Shift+→ — seek ±5 s\nCtrl+↑ / Ctrl+↓ — volume\n'

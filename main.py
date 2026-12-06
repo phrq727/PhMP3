@@ -392,29 +392,29 @@ def find_cover_file(path):
     return None
 
 
-def find_lyrics(path):
+LYR_DIR = 'txt'
+
+
+def lyrics_file(path):
+    """Файл текста: папка txt прямо рядом с самим треком."""
     d = os.path.dirname(path)
     stem = os.path.splitext(os.path.basename(path))[0]
-    cands = []
-    try:
-        for n in os.listdir(d):
-            if n.lower() == 'тексты' and os.path.isdir(os.path.join(d, n)):
-                cands.append(os.path.join(d, n, stem + '.txt'))
-    except OSError:
-        pass
-    cands.append(os.path.join(d, stem + '.txt'))
-    for c in cands:
-        if os.path.isfile(c):
+    return os.path.join(d, LYR_DIR, stem + '.txt')
+
+
+def find_lyrics(path):
+    c = lyrics_file(path)
+    if os.path.isfile(c):
+        try:
+            raw = open(c, 'rb').read()
+        except OSError:
+            return ''
+        for enc in ('utf-8-sig', 'cp1251'):
             try:
-                raw = open(c, 'rb').read()
-            except OSError:
-                continue
-            for enc in ('utf-8-sig', 'cp1251'):
-                try:
-                    return raw.decode(enc)
-                except UnicodeDecodeError:
-                    pass
-            return raw.decode('utf-8', 'replace')
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                pass
+        return raw.decode('utf-8', 'replace')
     return ''
 
 
@@ -994,7 +994,7 @@ class Main(QMainWindow):
             es = list(os.scandir(path))
         except OSError:
             return 0
-        dirs = sorted([e for e in es if e.is_dir() and e.name.lower() != 'тексты'], key=lambda e: nat(e.name))
+        dirs = sorted([e for e in es if e.is_dir() and e.name.lower() != LYR_DIR], key=lambda e: nat(e.name))
         files = sorted([e for e in es if e.is_file() and os.path.splitext(e.name)[1].lower() in AUDIO],
                        key=lambda e: nat(e.name))
         n = 0
@@ -1034,6 +1034,24 @@ class Main(QMainWindow):
         if p not in self.lcache:
             self.lcache[p] = find_lyrics(p)
         return self.lcache[p]
+
+    def save_lyrics(self, p, text):
+        """Сохраняет текст в txt рядом с треком (папка создаётся сама). Пустой текст — файл удаляется."""
+        f = lyrics_file(p)
+        text = text.replace('\r\n', '\n').strip()
+        try:
+            if text:
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                with open(f, 'w', encoding='utf-8', newline='\n') as fh:
+                    fh.write(text + '\n')
+            elif os.path.isfile(f):
+                os.remove(f)
+        except OSError as ex:
+            self.statusBar().showMessage(tr('Не удалось сохранить текст: ') + str(ex), 5000)
+            return False
+        self.lcache.pop(p, None)
+        self.statusBar().showMessage(tr('Текст сохранён') if text else tr('Текст удалён'), 2500)
+        return True
 
     def apply_filter(self):
         q = self.search.text().strip().lower()

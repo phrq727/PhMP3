@@ -1,4 +1,6 @@
 import os
+import webbrowser
+from urllib.parse import quote_plus
 import math
 import time
 import random
@@ -11,7 +13,8 @@ from PySide6.QtGui import (QPainter, QPixmap, QImage, QColor, QFont, QFontMetric
 from PySide6.QtWidgets import (QWidget, QAbstractButton, QScrollArea, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QTextEdit, QStackedWidget, QVBoxLayout, QHBoxLayout, QSlider,
                                QCheckBox, QComboBox, QPushButton, QMenu, QFrame, QGraphicsDropShadowEffect,
-                               QScrollBar, QStyle, QStyleOptionButton, QStyleOptionSlider, QApplication)
+                               QScrollBar, QStyle, QStyleOptionButton, QStyleOptionSlider, QApplication,
+                               QMessageBox)
 
 from icons import paint_icon, make_icon, poly
 import i18n
@@ -1693,6 +1696,43 @@ class TopBar(QWidget):
 
 
 # ---------------------------------------------------------------- боковая выдвижная панель (текст / очередь / EQ)
+class ClickLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(e)
+
+
+class LyricEdit(QTextEdit):
+    """Редактор текста: Ctrl+S — сохранить, Esc — отмена (работает и на русской раскладке)."""
+    saveReq = Signal()
+    cancelReq = Signal()
+    _WIN_KEYS = {0x53, 0x4C, 0x52, 0x4D, 0x46, 0x4F}  # S L R M F O — чтобы не срабатывали горячие клавиши окна
+
+    @staticmethod
+    def _is_s(e):
+        return bool(e.modifiers() & Qt.ControlModifier) and (e.key() == Qt.Key_S or e.nativeVirtualKey() == 0x53)
+
+    def event(self, e):
+        if e.type() == QEvent.ShortcutOverride:
+            ctrl = bool(e.modifiers() & Qt.ControlModifier)
+            if e.key() == Qt.Key_Escape or (ctrl and (e.nativeVirtualKey() in self._WIN_KEYS
+                                                      or e.key() in (Qt.Key_S, Qt.Key_L, Qt.Key_R,
+                                                                     Qt.Key_M, Qt.Key_F, Qt.Key_O))):
+                e.accept()
+                return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.cancelReq.emit()
+        elif self._is_s(e):
+            self.saveReq.emit()
+        else:
+            super().keyPressEvent(e)
+
 class SidePanel(Panel):
     radius = 4
 
@@ -1708,18 +1748,75 @@ class SidePanel(Panel):
         apply_soft_text(self.title, QColor(180, 162, 224, 110), 7.5)
         close = IconButton(v, 'close', tr('Закрыть (Esc)'), 30, self, pad=0.28)
         close.clicked.connect(v.close_side)
+        self.b_edit = IconButton(v, 'edit', tr('Править текст'), 30, self, pad=0.28)
+        self.b_edit.clicked.connect(self.start_edit)
         head.addWidget(self.title)
+        head.addWidget(self.b_edit)
         head.addStretch()
         head.addWidget(close)
         lay.addLayout(head)
         self.stack = QStackedWidget()
         lay.addWidget(self.stack, 1)
 
+        self.editing = False
+        self._edit_path = None
+        self._orig = ''
         self.lyr = QTextEdit()
         self.lyr.setReadOnly(True)
-        self.lyr.setPlaceholderText(tr('Текста для этого трека нет'))
         self.lyr.setVerticalScrollBar(ScrollBar(v, self.lyr))
-        self.stack.addWidget(self.lyr)
+
+        empty = QWidget()
+        el = QVBoxLayout(empty)
+        el.setContentsMargins(4, 4, 4, 0)
+        el.setSpacing(6)
+        none = ClickLabel(tr('Текста для этого трека нет'))
+        none.setWordWrap(True)
+        none.setCursor(Qt.PointingHandCursor)
+        none.setStyleSheet('color:rgba(232,226,244,0.42);font-size:16px;background:transparent')
+        none.clicked.connect(self.start_edit)
+        self.hint = ClickLabel(tr('Вы можете вставить текст'))
+        self.hint.setObjectName('lyrHint')
+        self.hint.setCursor(Qt.PointingHandCursor)
+        self.hint.clicked.connect(self.start_edit)
+        el.addWidget(none)
+        el.addWidget(self.hint)
+        el.addStretch()
+
+        ew = QWidget()
+        evl = QVBoxLayout(ew)
+        evl.setContentsMargins(0, 0, 0, 0)
+        evl.setSpacing(8)
+        self.ed = LyricEdit()
+        self.ed.setObjectName('lyrEd')
+        self.ed.setAcceptRichText(False)
+        self.ed.setPlaceholderText(tr('Вставь текст песни сюда…'))
+        self.ed.setVerticalScrollBar(ScrollBar(v, self.ed))
+        self.ed.saveReq.connect(self.save_edit)
+        self.ed.cancelReq.connect(self.cancel_edit)
+        evl.addWidget(self.ed, 1)
+        r1 = QHBoxLayout()
+        b_paste = QPushButton(tr('Вставить из буфера'))
+        b_paste.clicked.connect(self.paste_clip)
+        b_web = QPushButton(tr('Искать в интернете'))
+        b_web.clicked.connect(self.search_web)
+        r1.addWidget(b_paste)
+        r1.addWidget(b_web)
+        evl.addLayout(r1)
+        r2 = QHBoxLayout()
+        b_cancel = QPushButton(tr('Отмена'))
+        b_cancel.clicked.connect(self.cancel_edit)
+        b_save = QPushButton(tr('Сохранить (Ctrl+S)'))
+        b_save.clicked.connect(self.save_edit)
+        r2.addStretch()
+        r2.addWidget(b_cancel)
+        r2.addWidget(b_save)
+        evl.addLayout(r2)
+
+        self.lyr_stack = QStackedWidget()
+        self.lyr_stack.addWidget(self.lyr)    # 0 — текст
+        self.lyr_stack.addWidget(empty)       # 1 — текста нет
+        self.lyr_stack.addWidget(ew)          # 2 — редактор
+        self.stack.addWidget(self.lyr_stack)
 
         qw = QWidget()
         ql = QVBoxLayout(qw)
@@ -1775,11 +1872,84 @@ class SidePanel(Panel):
         m = self.v.main
         m.set_eq(list(self.v.lib.EQ_PRESETS.values())[i])
 
+    def set_title(self, i):
+        if i == 0 and self.editing:
+            t = tr('Редактирование текста')
+        else:
+            t = (tr('Текст песни'), tr('Очередь'), tr('Эквалайзер'))[i]
+        self.title.setText(t)
+        self.b_edit.setVisible(i == 0 and not self.editing)
+
+    def show_lyrics(self, text):
+        if not self.editing:
+            self.lyr_stack.setCurrentIndex(0 if text.strip() else 1)
+
+    def start_edit(self):
+        p = getattr(self.v.main, 'cur', None)
+        if not p or self.editing:
+            return
+        self.editing, self._edit_path = True, p
+        self.ed.setPlainText(self.v.main.lyrics_text(p))
+        self._orig = self.ed.toPlainText()
+        self.lyr_stack.setCurrentIndex(2)
+        self.set_title(0)
+        self.ed.setFocus()
+
+    def confirm_discard(self):
+        if self.ed.toPlainText() == self._orig:
+            return True
+        mb = QMessageBox(self.v)
+        mb.setWindowTitle(tr('Не сохранять изменения?'))
+        mb.setText(tr('Есть несохранённые правки. Выйти без сохранения?'))
+        yes = mb.addButton(tr('Выйти без сохранения'), QMessageBox.DestructiveRole)
+        mb.addButton(tr('Продолжить правку'), QMessageBox.RejectRole)
+        mb.exec()
+        return mb.clickedButton() is yes
+
+    def save_edit(self):
+        if self.editing and self.v.main.save_lyrics(self._edit_path, self.ed.toPlainText()):
+            self.end_edit()
+
+    def cancel_edit(self):
+        if self.editing and self.confirm_discard():
+            self.end_edit()
+
+    def end_edit(self):
+        self.editing = False
+        self._edit_path = None
+        p = getattr(self.v.main, 'cur', None)
+        if p:
+            self.v._set_lyrics(p)
+        else:
+            self.lyr_stack.setCurrentIndex(1)
+        self.set_title(max(0, self.v.side_idx))
+        self.v.setFocus()
+
+    def paste_clip(self):
+        t = QApplication.clipboard().text()
+        if t:
+            self.ed.insertPlainText(t)
+        self.ed.setFocus()
+
+    def search_web(self):
+        p = self._edit_path
+        if not p:
+            return
+        try:
+            artist = self.v.lib.read_meta(p)[0] or ''
+        except Exception:
+            artist = ''
+        q = f'{artist} {self.v.main.name_of(p)} {tr("текст песни")}'.strip()
+        webbrowser.open('https://www.google.com/search?q=' + quote_plus(q))
+
     def restyle(self):
         a = self.v.accent_light().name()
         self.setStyleSheet(f"""
             QTextEdit {{ background: transparent; border: none; color: rgba(232,226,244,0.92); font-size: 16px;
                         selection-background-color: {a}; }}
+            QTextEdit#lyrEd {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.14);
+                              border-radius: 3px; padding: 6px; }}
+            QLabel#lyrHint {{ color: {a}; font-size: 13px; background: transparent; }}
             QListWidget {{ background: transparent; border: none; outline: none; }}
             QListWidget::item {{ padding: 8px 8px; border-radius: 2px; color: rgba(226,220,238,0.88); }}
             QListWidget::item:hover {{ background: rgba(255,255,255,0.06); }}
@@ -3124,7 +3294,7 @@ class SettingsPage(QScrollArea):
         lay.addLayout(row_l)
 
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.0.1 by Phrq')
+        self.lbl_ver = QLabel('v1.0.2 by Phrq')
         self.lbl_ver.setAlignment(Qt.AlignCenter)
         self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
         lay.addWidget(self.lbl_ver)
@@ -3922,7 +4092,7 @@ class ImmersiveView(QWidget):
         opening = self.side_t < 0.5 or self._side_snap is not None
         self.side_idx = i
         self.side.stack.setCurrentIndex(i)
-        self.side.title.setText((tr('Текст песни'), tr('Очередь'), tr('Эквалайзер'))[i])
+        self.side.set_title(i)
         for k, (b1, b2) in enumerate(((self.sidebar.b_lyr, self.cnav.b_lyr),
                                       (self.sidebar.b_que, self.cnav.b_que),
                                       (self.sidebar.b_eq, self.cnav.b_eq))):
@@ -3932,6 +4102,10 @@ class ImmersiveView(QWidget):
             self._slide_side(1.0)
 
     def close_side(self):
+        if self.side.editing:
+            if not self.side.confirm_discard():
+                return
+            self.side.end_edit()
         self.side_idx = -1
         for b in (self.sidebar.b_lyr, self.sidebar.b_que, self.sidebar.b_eq,
                   self.cnav.b_lyr, self.cnav.b_que, self.cnav.b_eq):
@@ -3985,6 +4159,8 @@ class ImmersiveView(QWidget):
         m = self.main
         if self.search.isVisible() and self.search.t > 0.05:
             self.search.close_()
+        elif self.side_t > 0.05 and self.side.editing:
+            self.side.cancel_edit()
         elif self.side_t > 0.05:
             self.close_side()
         elif self.focus:
@@ -4052,7 +4228,10 @@ class ImmersiveView(QWidget):
         self.player.update()
 
     def _set_lyrics(self, p):
+        if self.side.editing:
+            return
         text = self.main.lyrics_text(p)
+        self.side.show_lyrics(text)
         lines, _ = self.lib.parse_lyrics(text)
         ed = self.side.lyr
         ed.setPlainText('\n'.join(lines))

@@ -339,6 +339,10 @@ def _check(p, c, w):
     _stroke(p, c, w)
     p.drawPath(poly([(4.5, 12.8), (9.8, 18), (19.5, 6.5)], False))
 
+def _edit(p, c, w):
+    _stroke(p, c, w)
+    p.drawPath(poly([(15.5, 5), (19, 8.5), (8.5, 19), (4.5, 19.5), (5, 15.5)]))
+    _line(p, 13, 7.5, 16.5, 11)
 
 ICONS = {
     'play': _play, 'pause': _pause, 'prev': _prev, 'next': _next, 'shuffle': _shuffle,
@@ -348,7 +352,7 @@ ICONS = {
     'keyboard': _keyboard, 'queue': _queue, 'lyrics': _lyrics, 'eq': _eq, 'search': _search,
     'close': _close, 'grid': _grid, 'list': _list, 'sparkle': _sparkle, 'back': _back,
     'focus': _focus, 'note': _note, 'disc': _disc, 'plus': _plus, 'font': _font,
-    'refresh': _refresh, 'check': _check,
+    'refresh': _refresh, 'check': _check, 'edit': _edit,
 }
 
 
