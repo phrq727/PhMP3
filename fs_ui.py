@@ -240,17 +240,13 @@ class FsMixin:
         a_shuf = menu.addAction(tr('Вперемешку'))
         menu.addSeparator()
         a_cov = menu.addAction(tr('Выбрать обложку…'))
-        a_hide = a_unhide = a_unlink = a_ren = a_del = None
+        a_unlink = a_ren = a_del = None
         if not is_root:
             if is_linked:
                 a_unlink = menu.addAction(tr('Отвязать от программы'))
             else:
-                a_hide = menu.addAction(tr('Убрать из альбомов'))
                 a_ren = menu.addAction(tr('Переименовать…'))
                 a_del = menu.addAction(tr('Удалить'))
-        if self.has_hidden_in(dpath):
-            menu.addSeparator()
-            a_unhide = menu.addAction(tr('Вернуть скрытые альбомы'))
         r = menu.exec(pos)
         if r is None:
             return
@@ -264,14 +260,10 @@ class FsMixin:
             self.set_cover(dpath)
         elif a_unlink is not None and r == a_unlink:
             self.unlink_album(dpath)
-        elif a_hide is not None and r == a_hide:
-            self.hide_album(dpath)
         elif a_ren is not None and r == a_ren:
             self.fs_rename(dpath)
         elif a_del is not None and r == a_del:
             self.fs_delete([dpath], album=True)
-        elif a_unhide is not None and r == a_unhide:
-            self.unhide_albums_in(dpath)
 
     # ---------- операции
     def fs_pick_transfer(self, paths, move):
