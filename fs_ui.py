@@ -72,20 +72,6 @@ class FolderPicker(QDialog):
         if self.lst.currentItem() is None and self.lst.count():
             self.lst.setCurrentRow(0)
 
-    def new_album(self):
-        it = self.lst.currentItem()
-        parent = it.data(Qt.UserRole) if it else self.root
-        name, ok = QInputDialog.getText(self, tr('Новый альбом'), tr('Название альбома:'))
-        if not ok or not name.strip():
-            return
-        path, err = fileops.make_dir(parent, name)
-        if err:
-            QMessageBox.warning(self, tr('Новый альбом'), err)
-            return
-        self.created = True
-        self.folders.append(path)
-        self.fill(select=path)
-
     def accept_current(self):
         it = self.lst.currentItem()
         if it is not None:
@@ -132,7 +118,7 @@ class FsMixin:
 
     def fs_key(self, e):
         """Клавиши полки: Delete, F2, Ctrl+A. True — нажатие обработано."""
-        if self.view_mode not in ('library', 'favs'):
+        if self.view_mode not in ('library', 'favs', 'top'):
             return False
         k = e.key()
         ctrl = bool(e.modifiers() & Qt.ControlModifier)
@@ -161,6 +147,11 @@ class FsMixin:
         self.main.remap_paths(fn)
         if self.cur_dir:
             self.cur_dir = fn(self.cur_dir)
+        if getattr(self, '_cur', None):
+            self._cur = fn(self._cur)
+        if getattr(self, 'vhs', None) and getattr(self.vhs, '_cur_path', None):
+            self.vhs._cur_path = fn(self.vhs._cur_path)
+            self.vhs._cur_label = self.main.name_of(self.vhs._cur_path)
 
     def _fs_finish(self, msg):
         self.sel = set()
@@ -242,16 +233,24 @@ class FsMixin:
         if dpath not in self.dirs:
             return
         is_root = fileops.same_path(dpath, self.main.root)
+        is_linked = self.is_linked_album(dpath)
         menu = QMenu(self)
         a_open = menu.addAction(tr('Открыть')) if not fileops.same_path(dpath, self.cur_dir) else None
         a_play = menu.addAction(tr('Играть'))
         a_shuf = menu.addAction(tr('Вперемешку'))
         menu.addSeparator()
         a_cov = menu.addAction(tr('Выбрать обложку…'))
-        a_ren = a_del = None
+        a_hide = a_unhide = a_unlink = a_ren = a_del = None
         if not is_root:
-            a_ren = menu.addAction(tr('Переименовать…'))
-            a_del = menu.addAction(tr('Удалить'))
+            if is_linked:
+                a_unlink = menu.addAction(tr('Отвязать от программы'))
+            else:
+                a_hide = menu.addAction(tr('Убрать из альбомов'))
+                a_ren = menu.addAction(tr('Переименовать…'))
+                a_del = menu.addAction(tr('Удалить'))
+        if self.has_hidden_in(dpath):
+            menu.addSeparator()
+            a_unhide = menu.addAction(tr('Вернуть скрытые альбомы'))
         r = menu.exec(pos)
         if r is None:
             return
@@ -263,10 +262,16 @@ class FsMixin:
             self.play_dir(dpath, True)
         elif r == a_cov:
             self.set_cover(dpath)
+        elif a_unlink is not None and r == a_unlink:
+            self.unlink_album(dpath)
+        elif a_hide is not None and r == a_hide:
+            self.hide_album(dpath)
         elif a_ren is not None and r == a_ren:
             self.fs_rename(dpath)
         elif a_del is not None and r == a_del:
             self.fs_delete([dpath], album=True)
+        elif a_unhide is not None and r == a_unhide:
+            self.unhide_albums_in(dpath)
 
     # ---------- операции
     def fs_pick_transfer(self, paths, move):
@@ -319,29 +324,102 @@ class FsMixin:
         self._fs_finish(msg)
 
     def fs_rename(self, path):
+        if self.start_inline_rename(path):
+            return
         isdir = os.path.isdir(path)
         base = os.path.basename(path.rstrip('\\/'))
         cur = base if isdir else os.path.splitext(base)[0]
         name, ok = QInputDialog.getText(self, tr('Переименовать'), tr('Новое имя:'), text=cur)
-        if not ok or name.strip() == cur:
-            return
+        if ok:
+            self.fs_rename_commit(path, name)
+
+    def fs_rename_commit(self, path, name):
+        isdir = os.path.isdir(path)
+        base = os.path.basename(path.rstrip('\\/'))
+        cur = base if isdir else os.path.splitext(base)[0]
+        name = (name or '').strip()
+        if not name or name == cur:
+            return True
         pairs, err = fileops.rename(path, name)
         if err:
             self._warn(err)
-            return
+            return False
         if pairs:
             self._apply_remap(fileops.make_remap(pairs))
             self._fs_finish(tr('Переименовано'))
+        return True
 
-    def new_album(self, parent):
-        name, ok = QInputDialog.getText(self, tr('Новый альбом'), tr('Название альбома:'))
-        if not ok or not name.strip():
-            return
+    def validate_new_album(self, parent, name):
+        err = fileops.check_name(name)
+        if err:
+            return err
+        path = os.path.join(parent, name.strip())
+        if os.path.lexists(path):
+            return tr('Такое имя уже есть')
+        return ''
+
+    def create_album_named(self, parent, name):
         path, err = fileops.make_dir(parent, name)
         if err:
             self._warn(err)
-            return
+            return False
         self._fs_finish(tr('Альбом создан') + ': ' + name.strip())
+        return True
+
+    def link_album_folder(self, parent):
+        src = QFileDialog.getExistingDirectory(self, tr('Привязать папку с ПК…'), os.path.expanduser('~'))
+        if not src or not os.path.isdir(src):
+            return False
+        src = os.path.normpath(src)
+        parts = [p for p in os.path.splitdrive(src)[1].strip('\\/').lower().split(os.sep) if p]
+        sys_roots = {'windows', 'program files', 'program files (x86)', 'programdata',
+                     'users', '$recycle.bin', 'system volume information'}
+        if (os.path.dirname(src) == src or not parts
+                or (len(parts) == 1 and parts[0] in sys_roots)
+                or fileops.same_path(src, os.path.expanduser('~'))):
+            self._warn(tr('Нельзя привязать диск целиком или системную папку'))
+            return False
+        if fileops.same_path(src, parent) or fileops.under(parent, [src]):
+            self._warn(tr('Недопустимое имя'))
+            return False
+        if os.path.normcase(src) in {os.path.normcase(os.path.normpath(p)) for p in self.dirs}:
+            self._warn(tr('Эта папка уже есть в библиотеке'))
+            return False
+        if self._is_huge_dir(src):
+            if not self._confirm(
+                    tr('Слишком большая папка'),
+                    tr('В этой папке слишком много файлов или подпапок — загрузка может сильно тормозить. Всё равно привязать?'),
+                    tr('Привязать')):
+                return False
+        pk = os.path.normcase(os.path.normpath(parent))
+        self.main.linked_albums.setdefault(pk, []).append(src)
+        self.main.save_state()
+        self._fs_finish(tr('Папка привязана') + ': ' + (os.path.basename(src.rstrip('\\/')) or src))
+        return True
+
+    def _is_huge_dir(self, root, max_dirs=200, max_files=3000):
+        nd = nf = 0
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                nd += 1
+                                if nd > max_dirs:
+                                    return True
+                                stack.append(e.path)
+                            else:
+                                nf += 1
+                                if nf > max_files:
+                                    return True
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return False
 
     def set_cover(self, dpath):
         start = dpath if os.path.isdir(dpath) else ''

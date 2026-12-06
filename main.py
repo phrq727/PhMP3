@@ -101,9 +101,12 @@ def fmt(sec):
 
 # ---------------------------------------------------------------- аудио-движок
 class Engine:
-    def __init__(self):
+    def __init__(self, device_name='', analog_fx=False):
+        self.device_name = device_name or ''
+        self.device_idx = self._find_device(self.device_name)
         try:
-            self.sr = int(sd.query_devices(kind='output')['default_samplerate'])
+            info = sd.query_devices(self.device_idx) if self.device_idx is not None else sd.query_devices(kind='output')
+            self.sr = int(info['default_samplerate'])
         except Exception:
             self.sr = 44100
         self.data = None
@@ -122,6 +125,9 @@ class Engine:
         self.volume = 0.8
         self.eq_on = False
         self.gains = [0.0] * 10
+        self.analog_fx = bool(analog_fx)
+        self.analog_mode = 'vinyl'  # 'vinyl' | 'vhs'
+        self._rng = np.random.default_rng(727)
         self.lock = threading.Lock()
         self.zi = np.zeros((10, 2, 2))
         self._calc()
@@ -129,23 +135,80 @@ class Engine:
         self.audio_error = ''
         self.open_stream()
 
+    @staticmethod
+    def list_output_devices():
+        """Список выходных аудиоустройств текущего системного Host API без дублей."""
+        try:
+            devs = sd.query_devices()
+            try:
+                def_host = sd.query_devices(kind='output')['hostapi']
+            except Exception:
+                def_host = None
+            out, seen = [], set()
+            for idx, d in enumerate(devs):
+                if d.get('max_output_channels', 0) <= 0:
+                    continue
+                if def_host is not None and d.get('hostapi') != def_host:
+                    continue
+                name = str(d.get('name', '')).strip()
+                if not name or name in seen:
+                    continue
+                low = name.lower()
+                if 'sound mapper' in low or 'primary sound driver' in low or 'переназначение' in low:
+                    continue
+                seen.add(name)
+                out.append((idx, name))
+            return out
+        except Exception:
+            return []
+
+    def _find_device(self, name):
+        if not name:
+            return None
+        for idx, nm in self.list_output_devices():
+            if nm == name:
+                return idx
+        return None
+
     def open_stream(self):
         """Открывает (или переоткрывает) аудиовыход. True — получилось."""
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+        dev = self.device_idx
         try:
-            if self.stream is not None:
-                try:
-                    self.stream.close()
-                except Exception:
-                    pass
             self.stream = sd.OutputStream(samplerate=self.sr, channels=2, dtype='float32',
-                                          blocksize=2048, callback=self._cb)
+                                          blocksize=2048, device=dev, callback=self._cb)
             self.stream.start()
             self.audio_error = ''
             return True
         except Exception as e:
+            if dev is not None:
+                try:
+                    info = sd.query_devices(dev)
+                    sr2 = int(info['default_samplerate'])
+                    if sr2 != self.sr:
+                        self.stream = sd.OutputStream(samplerate=sr2, channels=2, dtype='float32',
+                                                      blocksize=2048, device=dev, callback=self._cb)
+                        self.sr = sr2
+                        with self.lock:
+                            self._calc()
+                        self.stream.start()
+                        self.audio_error = ''
+                        return True
+                except Exception as e2:
+                    e = e2
             self.stream = None
             self.audio_error = str(e)
             return False
+
+    def set_device(self, name):
+        self.device_name = name or ''
+        self.device_idx = self._find_device(self.device_name)
+        return self.open_stream()
 
     def stream_alive(self):
         try:
@@ -173,107 +236,137 @@ class Engine:
 
     def _cb(self, out, frames, t, status):
         with self.lock:
+            buf = np.zeros((frames, 2), np.float64)
+            has_audio = False
             d = self.data
             if d is None:
                 self.rate = 0.0
+            else:
+                total = len(d)
+                if self.scratching:
+                    has_audio = True
+                    tau = 0.14 * self.sr
+                    diff = self.scratch_pos - self.pos
+                    target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
+                    next_rate = self.rate + (target_rate - self.rate) * 0.65
+                    if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
+                        next_rate = 0.0
+                    rates = np.linspace(self.rate, next_rate, frames, dtype=np.float64)
+                    positions = np.clip(self.pos + np.cumsum(rates) - rates, 0.0, total - 1.0001)
+                    idx = positions.astype(np.int64)
+                    frac = (positions - idx)[:, None]
+                    s0 = d[idx].astype(np.float64)
+                    s1 = d[idx + 1].astype(np.float64)
+                    samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
+                    env = np.clip(np.abs(rates) / 0.06, 0.0, 1.0)
+                    samples *= (env * env)[:, None]
+                    buf[:] = samples
+                    self.pos = float(np.clip(self.pos + float(np.sum(rates)), 0.0, total - 1.0001))
+                    self.rate = float(next_rate)
+                else:
+                    target = 1.0 if self.playing else 0.0
+                    if not self.vinyl_brake:
+                        self.rate = target
+
+                    if self.rate <= 0.004 and target == 0.0:
+                        self.rate = 0.0
+                    else:
+                        has_audio = True
+                        spd0 = self.spd
+                        spd1 = spd0 + (self.speed - spd0) * 0.5
+                        if abs(spd1 - self.speed) < 0.0005:
+                            spd1 = self.speed
+                        self.spd = spd1
+
+                        if self.playing and (self.rate >= 0.999 or self.brake_up <= 0) and spd0 == 1.0 and spd1 == 1.0:
+                            self.rate = 1.0
+                            p = int(self.pos)
+                            chunk = d[p:p + frames]
+                            n = len(chunk)
+                            if n:
+                                buf[:n] = chunk * (1.0 / 32768.0)
+                            self.pos = float(p + n)
+                            if n < frames:
+                                self.playing = False
+                                self.ended = True
+                                self.rate = 0.0
+                        else:
+                            steps = np.arange(frames, dtype=np.float64)
+                            if target == 0.0:
+                                decay = np.exp(-self.brake_down / self.sr)
+                                rates = self.rate * (decay ** steps)
+                                next_rate = self.rate * (decay ** frames)
+                                if next_rate < 0.004:
+                                    next_rate = 0.0
+                            else:
+                                decay = np.exp(-self.brake_up / self.sr)
+                                rates = 1.0 - (1.0 - self.rate) * (decay ** steps)
+                                next_rate = 1.0 - (1.0 - self.rate) * (decay ** frames)
+                                if next_rate > 0.999:
+                                    next_rate = 1.0
+
+                            if spd0 != 1.0 or spd1 != 1.0:
+                                rates = rates * (np.linspace(spd0, spd1, frames) if spd0 != spd1 else spd1)
+                            offsets = np.cumsum(rates) - rates
+                            positions = self.pos + offsets
+                            valid = positions < (total - 1)
+                            n = int(np.count_nonzero(valid))
+
+                            if n > 0:
+                                pos_v = positions[:n]
+                                idx = pos_v.astype(np.int64)
+                                frac = (pos_v - idx)[:, None]
+                                s0 = d[idx].astype(np.float64)
+                                s1 = d[idx + 1].astype(np.float64)
+                                samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
+                                if target == 0.0 or spd0 < 0.12 or spd1 < 0.12:
+                                    samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
+                                buf[:n] = samples
+
+                            self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
+                            self.rate = next_rate
+
+                            if n < frames:
+                                if self.playing:
+                                    self.playing = False
+                                    self.ended = True
+                                self.rate = 0.0
+
+            if has_audio and self.eq_on:
+                buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
+                buf *= self.pre
+
+            if has_audio and self.analog_fx:
+                w = self._rng.standard_normal((frames, 2))
+                w = 0.25 * np.roll(w, 1, axis=0) + 0.5 * w + 0.25 * np.roll(w, -1, axis=0)
+                w = 0.25 * np.roll(w, 1, axis=0) + 0.5 * w + 0.25 * np.roll(w, -1, axis=0)
+                gain = min(1.0, max(0.2, abs(self.rate)))
+                if self.analog_mode == 'vhs':
+                    buf += w * (0.0042 * gain)
+                else:
+                    buf += w * (0.0028 * gain)
+                    spd = min(1.6, abs(self.rate * self.spd))
+                    if spd > 0.05:
+                        n_ticks = int(self._rng.poisson(1.4 * spd))
+                        for _ in range(min(n_ticks, 6)):
+                            ix = int(self._rng.integers(0, max(1, frames - 16)))
+                            big = self._rng.random() < 0.14
+                            amp = float(self._rng.uniform(0.055, 0.11) if big else self._rng.uniform(0.012, 0.042))
+                            sign = 1.0 if self._rng.random() < 0.5 else -1.0
+                            ln = 14 if big else 6
+                            env = sign * amp * np.exp(-np.arange(ln) / (3.2 if big else 1.4))
+                            bal = float(self._rng.uniform(0.35, 1.0))
+                            if self._rng.random() < 0.5:
+                                buf[ix:ix + ln, 0] += env
+                                buf[ix:ix + ln, 1] += env * bal
+                            else:
+                                buf[ix:ix + ln, 0] += env * bal
+                                buf[ix:ix + ln, 1] += env
+
+            if not has_audio:
                 out.fill(0)
                 return
 
-            buf = np.zeros((frames, 2), np.float64)
-            total = len(d)
-
-            if self.scratching:
-                tau = 0.14 * self.sr
-                diff = self.scratch_pos - self.pos
-                target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
-                next_rate = self.rate + (target_rate - self.rate) * 0.65
-                if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
-                    next_rate = 0.0
-                rates = np.linspace(self.rate, next_rate, frames, dtype=np.float64)
-                positions = np.clip(self.pos + np.cumsum(rates) - rates, 0.0, total - 1.0001)
-                idx = positions.astype(np.int64)
-                frac = (positions - idx)[:, None]
-                s0 = d[idx].astype(np.float64)
-                s1 = d[idx + 1].astype(np.float64)
-                samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
-                env = np.clip(np.abs(rates) / 0.06, 0.0, 1.0)
-                samples *= (env * env)[:, None]
-                buf[:] = samples
-                self.pos = float(np.clip(self.pos + float(np.sum(rates)), 0.0, total - 1.0001))
-                self.rate = float(next_rate)
-            else:
-                target = 1.0 if self.playing else 0.0
-                if not self.vinyl_brake:
-                    self.rate = target
-
-                if self.rate <= 0.004 and target == 0.0:
-                    self.rate = 0.0
-                    out.fill(0)
-                    return
-
-                spd0 = self.spd
-                spd1 = spd0 + (self.speed - spd0) * 0.5
-                if abs(spd1 - self.speed) < 0.0005:
-                    spd1 = self.speed
-                self.spd = spd1
-
-                if self.playing and (self.rate >= 0.999 or self.brake_up <= 0) and spd0 == 1.0 and spd1 == 1.0:
-                    self.rate = 1.0
-                    p = int(self.pos)
-                    chunk = d[p:p + frames]
-                    n = len(chunk)
-                    if n:
-                        buf[:n] = chunk * (1.0 / 32768.0)
-                    self.pos = float(p + n)
-                    if n < frames:
-                        self.playing = False
-                        self.ended = True
-                        self.rate = 0.0
-                else:
-                    steps = np.arange(frames, dtype=np.float64)
-                    if target == 0.0:
-                        decay = np.exp(-self.brake_down / self.sr)
-                        rates = self.rate * (decay ** steps)
-                        next_rate = self.rate * (decay ** frames)
-                        if next_rate < 0.004:
-                            next_rate = 0.0
-                    else:
-                        decay = np.exp(-self.brake_up / self.sr)
-                        rates = 1.0 - (1.0 - self.rate) * (decay ** steps)
-                        next_rate = 1.0 - (1.0 - self.rate) * (decay ** frames)
-                        if next_rate > 0.999:
-                            next_rate = 1.0
-
-                    if spd0 != 1.0 or spd1 != 1.0:
-                        rates = rates * (np.linspace(spd0, spd1, frames) if spd0 != spd1 else spd1)
-                    offsets = np.cumsum(rates) - rates
-                    positions = self.pos + offsets
-                    valid = positions < (total - 1)
-                    n = int(np.count_nonzero(valid))
-
-                    if n > 0:
-                        pos_v = positions[:n]
-                        idx = pos_v.astype(np.int64)
-                        frac = (pos_v - idx)[:, None]
-                        s0 = d[idx].astype(np.float64)
-                        s1 = d[idx + 1].astype(np.float64)
-                        samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
-                        if target == 0.0 or spd0 < 0.12 or spd1 < 0.12:
-                            samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
-                        buf[:n] = samples
-
-                    self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
-                    self.rate = next_rate
-
-                    if n < frames:
-                        if self.playing:
-                            self.playing = False
-                            self.ended = True
-                        self.rate = 0.0
-
-            if self.eq_on:
-                buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
-                buf *= self.pre
             buf *= self.volume
             np.clip(buf, -1, 1, out=buf)
             out[:] = buf
@@ -581,16 +674,28 @@ class Main(QMainWindow):
         super().__init__()
         self.setWindowTitle('PhMP3')
         self.resize(1300, 800)
-        self.eng = Engine()
+        self.st = self.load_state()
+        self.eng = Engine(device_name=self.st.get('audio_device', ''),
+                          analog_fx=bool(self.st.get('analog_fx', False)))
         self.loader = Loader()
         self.loader.done.connect(self.on_loaded)
         self.loader.thumb.connect(self.on_thumb)
-        self.st = self.load_state()
         self.font_family, self.font_file, self.font_custom = 'Segoe UI', '', False
         self._init_font()
         self.favs, self.heard = set(self.st.get('favs', [])), set(self.st.get('heard', []))
+        pl_raw = self.st.get('plays', {})
+        self.plays = {p: int(c) for p, c in pl_raw.items() if isinstance(p, str) and int(c) > 0} if isinstance(pl_raw, dict) else {}
         ao = self.st.get('album_order', {})
         self.album_order = dict(ao) if isinstance(ao, dict) else {}
+        ha = self.st.get('hidden_albums', [])
+        self.hidden_albums = {os.path.normcase(os.path.normpath(p)) for p in ha if isinstance(p, str)} if isinstance(ha, list) else set()
+        la = self.st.get('linked_albums', {})
+        self.linked_albums = {}
+        if isinstance(la, dict):
+            for par, lst in la.items():
+                if isinstance(par, str) and isinstance(lst, list):
+                    pk = os.path.normcase(os.path.normpath(par))
+                    self.linked_albums[pk] = [os.path.normpath(x) for x in lst if isinstance(x, str)]
         self.items, self.lcache = {}, {}
         self.playlist, self.order, self.opos = [], [], 0
         self.queue, self.history = [], []
@@ -664,12 +769,15 @@ class Main(QMainWindow):
         d = dict(root=self.root, cur=self.cur, pos=self.eng.position(), volume=self.vol.value(),
                  eq_on=self.eq_on.isChecked(), gains=[s.value() for s in self.eq_sliders],
                  shuffle=self.shuffle, repeat=self.repeat, playlist=self.playlist, favs=sorted(self.favs),
-                 heard=sorted(self.heard), fsize=self.lyrics.fsize,
-                 vinyl=self.imm.vinyl, auto_vhs=self.imm.auto_vhs, lang=i18n.LANG,
+                 heard=sorted(self.heard), plays=self.plays, fsize=self.lyrics.fsize,
+                 audio_device=self.eng.device_name, analog_fx=self.eng.analog_fx,
+                 vinyl=self.imm.vinyl, auto_vhs=self.imm.auto_vhs, vhs_restart=self.imm.vhs_restart, vinyl_restart=self.imm.vinyl_restart, tv_ratio=self.imm.tv_ratio, lang=i18n.LANG,
                  grunge=self.imm.grunge,
                  font=self.font_family, font_file=self.font_file, font_custom=self.font_custom,
                  shelf_scale=self.imm.shelf_scale,
                  album_order=self.album_order,
+                 hidden_albums=sorted(self.hidden_albums),
+                 linked_albums=self.linked_albums,
                  win_pos=self._capture_win_pos())
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -843,6 +951,8 @@ class Main(QMainWindow):
         QShortcut(QKeySequence('Esc'), self, activated=self.on_escape)
         self.imm = ImmersiveView(self, sys.modules[__name__])
         self.setCentralWidget(self.imm)
+        self.statusBar().hide()
+        self.statusBar().messageChanged.connect(self.imm.show_notice)
 
     def apply_font(self, family, path, notify=True, custom=True):
         if path and os.path.isfile(path):
@@ -988,6 +1098,7 @@ class Main(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             n = self.build(self.tree.invisibleRootItem(), root)
+            n += self._attach_linked(self.tree.invisibleRootItem(), root)
         finally:
             QApplication.restoreOverrideCursor()
         self.lbl_root.setText(f'{os.path.basename(root)} · {n} треков')
@@ -1001,9 +1112,14 @@ class Main(QMainWindow):
         if not self.root or not os.path.isdir(self.root):
             return
         cur = self.cur
+        prev_cover = self.cover_pix if getattr(self, '_has_real_cover', False) else None
         self.load_root(self.root)
         if cur and cur in self.items:
             self.update_track_ui(cur)
+            if not self._has_real_cover and prev_cover is not None and not prev_cover.isNull():
+                self.cover_pix = prev_cover
+                self._has_real_cover = True
+                self.update_cover()
             if hasattr(self, 'imm'):
                 self.imm.refresh_current_cover()
         self.statusBar().showMessage(tr('Папка обновлена'), 2500)
@@ -1050,6 +1166,41 @@ class Main(QMainWindow):
             n += 1
         return n
 
+    def _attach_linked(self, root_item, root_path):
+        if not getattr(self, 'linked_albums', None):
+            return 0
+        dir_items = {os.path.normcase(os.path.normpath(root_path)): root_item}
+
+        def collect_dirs(it):
+            for i in range(it.childCount()):
+                ch = it.child(i)
+                if ch.data(0, KIND) == 'dir':
+                    dir_items[os.path.normcase(os.path.normpath(ch.data(0, PATH)))] = ch
+                    collect_dirs(ch)
+        collect_dirs(root_item)
+
+        added = 0
+        for pk, paths in list(self.linked_albums.items()):
+            par_it = dir_items.get(pk)
+            if par_it is None:
+                continue
+            for lp in paths:
+                lp = os.path.normpath(lp)
+                if not os.path.isdir(lp) or os.path.dirname(lp) == lp:
+                    continue
+                lk = os.path.normcase(lp)
+                if lk in dir_items:
+                    continue
+                it = QTreeWidgetItem()
+                it.setText(0, os.path.basename(lp.rstrip('\\/')) or lp)
+                it.setData(0, KIND, 'dir')
+                it.setData(0, PATH, lp)
+                it.setIcon(0, self.ico_dir)
+                par_it.addChild(it)
+                dir_items[lk] = it
+                added += self.build(it, lp)
+        return added
+
     def refresh_item(self, p):
         it = self.items.get(p)
         if it:
@@ -1088,11 +1239,19 @@ class Main(QMainWindow):
         """Подменяет пути (после переноса / переименования) в избранном, плейлисте, очереди и истории."""
         self.favs = {fn(p) for p in self.favs}
         self.heard = {fn(p) for p in self.heard}
+        if self.plays:
+            np_plays = {}
+            for p, c in self.plays.items():
+                np_ = fn(p)
+                np_plays[np_] = np_plays.get(np_, 0) + c
+            self.plays = np_plays
         self.playlist = [fn(p) for p in self.playlist]
         self.queue = [fn(p) for p in self.queue]
         self.history = [fn(p) for p in self.history]
         if self.cur:
             self.cur = fn(self.cur)
+        if getattr(self, 'hidden_albums', None):
+            self.hidden_albums = {os.path.normcase(os.path.normpath(fn(p))) for p in self.hidden_albums}
         if self.album_order:
             new_ord = {}
             for par, names in self.album_order.items():
@@ -1284,6 +1443,7 @@ class Main(QMainWindow):
         pm = QPixmap.fromImage(img)
         if not pm.isNull():
             self.cover_pix = pm
+            self._has_real_cover = True
             if hasattr(self, 'imm'):
                 self.imm.refresh_current_cover()
 
@@ -1373,10 +1533,6 @@ class Main(QMainWindow):
         pm = QPixmap()
         if emb:
             pm.loadFromData(emb)
-        if pm.isNull():
-            cf = find_cover_file(p)
-            if cf:
-                pm = QPixmap(cf)
         self._has_real_cover = not pm.isNull()
         self.cover_pix = pm if self._has_real_cover else placeholder()
         self.update_cover()
@@ -1486,8 +1642,23 @@ class Main(QMainWindow):
         f = bool(self.cur) and self.cur in self.favs
         self.b_fav.setIcon(make_icon('heart_fill' if f else 'heart', '#a88ed9' if f else '#e0dce8'))
 
+    def set_audio_device(self, name):
+        old_sr = self.eng.sr
+        pos = self.eng.position()
+        was_playing = self.eng.playing
+        ok = self.eng.set_device(name)
+        if not ok:
+            self.statusBar().showMessage(tr('Нет доступа к звуковому устройству'), 4000)
+            return
+        if self.eng.sr != old_sr and self.cur and os.path.exists(self.cur):
+            self.play_path(self.cur, push=False, from_pos=pos, autoplay=was_playing)
+        self.save_state()
+
     def mark_heard(self, p):
-        if p and p not in self.heard:
+        if not p:
+            return
+        self.plays[p] = self.plays.get(p, 0) + 1
+        if p not in self.heard:
             self.heard.add(p)
             self.refresh_item(p)
 
@@ -1502,7 +1673,9 @@ class Main(QMainWindow):
                     tr('Звуковое устройство восстановлено') if ok else tr('Нет доступа к звуковому устройству'), 3000)
         if self.eng.ended:
             self.eng.ended = False
-            self.mark_heard(self.cur)
+            if not self.marked:
+                self.marked = True
+                self.mark_heard(self.cur)
             self.next_track(auto=True)
             self.upd_play()
         d, pos = self.eng.duration(), self.eng.position()

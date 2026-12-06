@@ -368,6 +368,24 @@ def _tv_shrink(p, c, w):
     p.drawPath(poly([(10.5, 19), (10.5, 13.5), (5, 13.5)], False))
     _line(p, 4.5, 19.5, 10.2, 13.8)
 
+
+def _link(p, c, w):
+    _stroke(p, c, w)
+    a = QPainterPath()
+    a.moveTo(10.2, 13.8)
+    a.lineTo(8.1, 15.9)
+    a.arcTo(QRectF(4.2, 12.0, 7.8, 7.8), 225, 180)
+    a.lineTo(13.8, 14.2)
+    p.drawPath(a)
+    b = QPainterPath()
+    b.moveTo(13.8, 10.2)
+    b.lineTo(15.9, 8.1)
+    b.arcTo(QRectF(12.0, 4.2, 7.8, 7.8), 45, 180)
+    b.lineTo(10.2, 9.8)
+    p.drawPath(b)
+    _line(p, 9.5, 14.5, 14.5, 9.5)
+
+
 ICONS = {
     'play': _play, 'pause': _pause, 'prev': _prev, 'next': _next, 'shuffle': _shuffle,
     'repeat': _repeat, 'repeat1': _repeat1, 'heart': _heart, 'heart_fill': _heart_fill,
@@ -377,7 +395,7 @@ ICONS = {
     'close': _close, 'grid': _grid, 'list': _list, 'sparkle': _sparkle, 'back': _back,
     'focus': _focus, 'note': _note, 'disc': _disc, 'plus': _plus, 'font': _font,
     'refresh': _refresh, 'check': _check, 'edit': _edit,
-    'cassette': _cassette, 'tv_expand': _tv_expand, 'tv_shrink': _tv_shrink,
+    'cassette': _cassette, 'tv_expand': _tv_expand, 'tv_shrink': _tv_shrink, 'link': _link,
 }
 
 

@@ -167,13 +167,15 @@ class VideoDecoder:
         last_pts = None
         dec_iter = None
         skip_nonkey = False
+        seek_goal = None
 
         def drop():
-            nonlocal container, vstream, dec_iter, last_pts, skip_nonkey
+            nonlocal container, vstream, dec_iter, last_pts, skip_nonkey, seek_goal
             dec_iter = None
             vstream = None
             last_pts = None
             skip_nonkey = False
+            seek_goal = None
             if container is not None:
                 try:
                     container.close()
@@ -242,19 +244,39 @@ class VideoDecoder:
                 except Exception:
                     pass
 
-            need_seek = (
-                dec_iter is None
-                or last_pts is None
-                or target < last_pts - 0.16
-                or target > last_pts + (0.28 if scrub else 1.35)
-            )
+            if dec_iter is None:
+                if target <= 0.15:
+                    dec_iter = container.decode(vstream)
+                    last_pts = None
+                    seek_goal = target
+                    need_seek = False
+                else:
+                    need_seek = True
+            elif seek_goal is not None:
+                if 0.0 <= target - seek_goal <= 1.2:
+                    seek_goal = target
+                need_seek = (
+                    (last_pts is not None and target < last_pts - 0.16)
+                    or target < seek_goal - 0.5
+                    or target > seek_goal + 2.5
+                )
+            else:
+                need_seek = (
+                    last_pts is None
+                    or target < last_pts - 0.16
+                    or target > last_pts + (0.28 if scrub else 1.5)
+                )
 
             if need_seek:
                 try:
                     ts = int(max(0.0, target + t0) * av.time_base)
                     container.seek(ts, backward=True, any_frame=False)
+                except Exception:
+                    pass
+                try:
                     dec_iter = container.decode(vstream)
                     last_pts = None
+                    seek_goal = target
                 except Exception:
                     dec_iter = None
                     self._ev.wait(0.05)
@@ -263,6 +285,7 @@ class VideoDecoder:
 
             # если уже впереди target — ждём следующий тик
             if last_pts is not None and not scrub and last_pts >= target + 0.004:
+                seek_goal = None
                 wait_s = min(0.025, max(0.003, last_pts - target))
                 self._ev.wait(wait_s)
                 self._ev.clear()
@@ -272,7 +295,7 @@ class VideoDecoder:
             got = None
             got_pts = None
             steps = 0
-            max_steps = 4 if scrub else 18
+            max_steps = 4 if scrub else (48 if seek_goal is not None else 16)
             try:
                 while steps < max_steps:
                     frame = next(dec_iter)
@@ -285,6 +308,7 @@ class VideoDecoder:
                     got = frame
                     got_pts = pts
                     if scrub or pts >= target - 0.015:
+                        seek_goal = None
                         break
                     # прерываем догоняющий цикл, если пользователь уже переключил трек
                     with self._lock:
@@ -292,11 +316,12 @@ class VideoDecoder:
                             got = None
                             break
             except StopIteration:
-                # конец видео: ждём перемотки или нового трека
+                seek_goal = None
                 self._ev.wait(0.05)
                 self._ev.clear()
             except Exception:
                 dec_iter = None
+                seek_goal = None
                 self._ev.wait(0.04)
                 self._ev.clear()
 
@@ -406,9 +431,11 @@ class VhsStage:
         self._btn_hov = 0.0          # наведение на кнопку переключения в левом нижнем углу
         self._btn_on = False
         self._started_video = False
+        self._restart_pos = False
         self._audio_ready = False
         self._want_autoplay = True
         self._resume_on_exit = False
+        self._restart_on_exit = False
         self._prev_label = ''
         self._cur_label = ''
         self._frame_pm = None
@@ -440,7 +467,12 @@ class VhsStage:
         self._want_autoplay = bool(autoplay)
         if self._started_video and self.state in ('entering', 'swapping', 'playing'):
             if self._want_autoplay:
-                self.v.main.eng.play_from_start()
+                eng = self.v.main.eng
+                if self._restart_pos or eng.ended or (eng.data is not None and eng.pos >= len(eng.data)):
+                    eng.play_from_start()
+                else:
+                    eng.rate = 1.0
+                    eng.playing = True
             self._want_autoplay = False
 
     def spectrum_alpha(self):
@@ -473,26 +505,28 @@ class VhsStage:
         if self.state in ('idle', 'exiting'):
             if not m.cur or not is_video(m.cur):
                 return
-            self.enter(m.cur)
+            self.enter(m.cur, restart=self.v.vhs_restart)
         else:
             self.exit()
 
-    def enter(self, path, autoplay=True):
+    def enter(self, path, autoplay=True, restart=True):
         m = self.v.main
         eng = m.eng
         self._cur_path = path
         self._cur_label = m.name_of(path)
         self._prev_label = self._cur_label
         self._started_video = False
+        self._restart_pos = bool(restart)
         self._audio_ready = eng.data is not None
         self._want_autoplay = bool(autoplay)
+        start_pos = 0.0 if self._restart_pos else max(0.0, eng.position())
         # пластинка плавно тормозит (если винил включён — срабатывает vinyl_brake)
         eng.vinyl_brake = bool(self.v.vinyl)
         eng.playing = False
         m.upd_play()
         self.state = 'entering'
         self.t = 0.0
-        self.dec.open(path, start_pos=0.0)
+        self.dec.open(path, start_pos=start_pos)
         self.v.player.update()
 
     def enter_instant(self, path):
@@ -521,10 +555,12 @@ class VhsStage:
         if from_track_change:
             # переключились на аудио: новый трек уже грузится/играет, не ставим его на паузу
             self._resume_on_exit = False
+            self._restart_on_exit = False
             eng.vinyl_brake = bool(self.v.vinyl)
             self.dec.set_active(False)
         else:
             self._resume_on_exit = bool(eng.playing)
+            self._restart_on_exit = bool(self.v.vinyl_restart)
             eng.vinyl_brake = False
             eng.playing = False
             m.upd_play()
@@ -562,6 +598,7 @@ class VhsStage:
         self._prev_label = self._cur_label or m.name_of(path)
         self._cur_label = m.name_of(path)
         self._started_video = False
+        self._restart_pos = True
         self._audio_ready = m.eng.data is not None
         self._want_autoplay = bool(m.eng.playing or m.pending[1])
         m.eng.vinyl_brake = False
@@ -625,7 +662,11 @@ class VhsStage:
                 self._started_video = True
                 eng.vinyl_brake = False
                 if self._audio_ready and self._want_autoplay:
-                    eng.play_from_start()
+                    if self._restart_pos or eng.ended or (eng.data is not None and eng.pos >= len(eng.data)):
+                        eng.play_from_start()
+                    else:
+                        eng.rate = 1.0
+                        eng.playing = True
                     m.upd_play()
                     self._want_autoplay = False
             if self.t >= 1.0:
@@ -652,6 +693,8 @@ class VhsStage:
                 self.t = 0.0
                 self.dec.close()
                 eng.vinyl_brake = bool(self.v.vinyl)
+                if self._restart_on_exit and eng.data is not None:
+                    eng.seek(0)
                 if self._resume_on_exit and eng.data is not None:
                     eng.playing = True
                     m.upd_play()
@@ -665,7 +708,10 @@ class VhsStage:
                 self.dec.sync(self._scrub_pos, scrubbing=True)
             else:
                 lat = self.v._latency / float(max(1, eng.sr))
-                pos = 0.0 if not self._started_video else max(0.0, eng.position() - lat)
+                if not self._started_video:
+                    pos = 0.0 if self._restart_pos else max(0.0, eng.position())
+                else:
+                    pos = max(0.0, eng.position() - lat)
                 self.dec.sync(pos, scrubbing=False)
             img, seq, aspect = self.dec.get_frame()
             self._aspect = aspect
@@ -692,11 +738,13 @@ class VhsStage:
         return is_video(self.v.main.cur)
 
     def layout_rects(self):
-        """Точная 2D-геометрия: 16:9 ЭЛТ строго сверху на плоском магнитофоне, по центру PlayerPage."""
+        """Точная 2D-геометрия: ЭЛТ (16:9 или 4:3) сверху на плоском магнитофоне, по центру PlayerPage."""
         pl = self.v.player
         cx, cy, size, ty, aw = pl.params()
-        scr_h = size * 0.91
-        scr_w = scr_h * (16.0 / 9.0)
+        is_43 = getattr(self.v, 'tv_ratio', '16:9') == '4:3'
+        ratio = (4.0 / 3.0) if is_43 else (16.0 / 9.0)
+        scr_h = size * (0.94 if is_43 else 0.91)
+        scr_w = scr_h * ratio
         # запас по ширине (чтобы не налезть на фейдер) и по высоте (до названия трека)
         max_w = max(160.0, aw - (44.0 if self.v.compact else 148.0))
         if scr_w * 1.16 > max_w:
