@@ -4,14 +4,14 @@ import time
 import random
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QLineF, QEasingCurve, Signal
-from PySide6.QtGui import (QPainter, QPixmap, QImage, QColor, QFont, QFontMetrics, QPainterPath, QLinearGradient,
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QLineF, QEasingCurve, Signal, QEvent
+from PySide6.QtGui import (QPainter, QPixmap, QImage, QColor, QFont, QFontMetrics, QPainterPath, QPainterPathStroker, QLinearGradient,
                            QRadialGradient, QConicalGradient, QPen, QCursor, QTextCursor, QTextBlockFormat,
                            QShortcut, QKeySequence)
 from PySide6.QtWidgets import (QWidget, QAbstractButton, QScrollArea, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QTextEdit, QStackedWidget, QVBoxLayout, QHBoxLayout, QSlider,
                                QCheckBox, QComboBox, QPushButton, QMenu, QFrame, QGraphicsDropShadowEffect,
-                               QStyle, QStyleOptionButton)
+                               QScrollBar, QStyle, QStyleOptionButton, QStyleOptionSlider, QApplication)
 
 from icons import paint_icon, make_icon, poly
 import i18n
@@ -20,6 +20,7 @@ from i18n import tr
 FONT = 'Segoe UI'
 DEFAULT_ACCENT = '#8469b8'
 FAV_DIR = '__favs__'
+PITCH_SNAP = 2.5  # «магнит» фейдера скорости к нулю, в процентах
 
 BG_MAIN = QColor('#08070b')
 BG_SIDE = QColor('#0a090e')
@@ -1199,6 +1200,80 @@ class Bar(QWidget):
             p.drawEllipse(QPointF(m + fw, cy), r, r)
 
 
+class ScrollBar(QScrollBar):
+    def __init__(self, v, parent=None):
+        super().__init__(Qt.Vertical, parent)
+        self.v = v
+        self.hov = 0.0
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("""
+            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px 0; border: none; }
+            QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+            QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+        """)
+
+    def _h(self, x):
+        self.hov = x
+        self.update()
+
+    def enterEvent(self, e):
+        animate(self, 'h', self.hov, 1.0, 140, on_value=self._h)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        animate(self, 'h', self.hov, 0.0, 200, on_value=self._h)
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        super().mousePressEvent(e)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e)
+        self.update()
+
+    def paintEvent(self, e):
+        if self.maximum() <= self.minimum():
+            return
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        sr = self.style().subControlRect(QStyle.CC_ScrollBar, opt, QStyle.SC_ScrollBarSlider, self)
+        if sr.height() <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        k = 1.0 if self.isSliderDown() else self.hov
+        cx = self.width() / 2.0
+
+        # тонкая направляющая, проявляется при наведении
+        if k > 0.01:
+            p.setPen(QPen(QColor(215, 208, 232, int(24 * k)), 1.0))
+            p.drawLine(QPointF(cx, 4.0), QPointF(cx, self.height() - 4.0))
+
+        # сам ползунок
+        bw = 3.0 + 2.2 * k
+        bh = max(26.0, float(sr.height()))
+        by = min(float(sr.top()), max(0.0, self.height() - bh))
+        r = QRectF(cx - bw / 2.0, by, bw, bh)
+        p.setPen(Qt.NoPen)
+
+        al = self.v.accent_light()
+        if k > 0.02:
+            p.setBrush(with_alpha(al, int(48 * k)))
+            p.drawRoundedRect(r.adjusted(-1.5, -1.0, 1.5, 1.0), 2.0, 2.0)
+
+        base = lerp_color(QColor(186, 178, 206, 85), with_alpha(al, 215), k)
+        p.setBrush(base)
+        p.drawRoundedRect(r, 1.5, 1.5)
+
+        if k > 0.05:
+            p.save()
+            p.setOpacity(0.75 * k)
+            paint_textured_fill(p, r, self.v.accent, seed=31, strength=1.1, fade_right=False)
+            p.restore()
+        p.end()
+
+
 class ActionButton(QAbstractButton):
     def __init__(self, v, text, icon, parent=None, filled=True):
         super().__init__(parent)
@@ -1643,12 +1718,14 @@ class SidePanel(Panel):
         self.lyr = QTextEdit()
         self.lyr.setReadOnly(True)
         self.lyr.setPlaceholderText(tr('Текста для этого трека нет'))
+        self.lyr.setVerticalScrollBar(ScrollBar(v, self.lyr))
         self.stack.addWidget(self.lyr)
 
         qw = QWidget()
         ql = QVBoxLayout(qw)
         ql.setContentsMargins(0, 0, 0, 0)
         self.qlist = QListWidget()
+        self.qlist.setVerticalScrollBar(ScrollBar(v, self.qlist))
         self.qlist.setContextMenuPolicy(Qt.CustomContextMenu)
         self.qlist.itemDoubleClicked.connect(self._qplay)
         self.qlist.customContextMenuRequested.connect(self._qmenu)
@@ -1766,6 +1843,14 @@ class PlayerPage(QWidget):
         self._cover_rect = QRectF()
         self._scratch = False
         self._scratch_ang = 0.0
+        self._pitch_drag = False
+        self._pitch_off = 0.0
+        self._fopen = False  # фейдер скорости по умолчанию спрятан
+        self._ft = 0.0  # 0 — спрятан, 1 — показан (анимация)
+        self._edge_hov = 0.0  # подсветка кнопки у края
+        self._edge_on = False
+        self.setMouseTracking(True)
+        self._pitch = round((float(getattr(v.main.eng, 'speed', 1.0)) - 1.0) * 100.0, 1)
         self._cache = {}
         self._glow = None
         self._glow_key = None
@@ -1783,6 +1868,11 @@ class PlayerPage(QWidget):
         return math.degrees(math.atan2(pos.y() - cy, pos.x() - cx))
 
     def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self._edge_hit(e.position()):
+            self.toggle_fader()
+            return
+        if e.button() == Qt.LeftButton and self._fader_grab(e.position()):
+            return
         if (e.button() == Qt.LeftButton and self.v.vinyl
                 and self.v.main.eng.data is not None and self._cover_rect.contains(e.position())):
             self._scratch = True
@@ -1791,6 +1881,11 @@ class PlayerPage(QWidget):
             self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
+        if self._pitch_drag:
+            self.set_pitch(self._y_to_pitch(e.position().y() - self._pitch_off))
+            return
+        if not self._scratch:
+            self._edge_probe(e.position())
         if self._scratch:
             cx, cy, _, _, _ = self.params()
             if math.hypot(e.position().x() - cx, e.position().y() - cy) < 18.0:
@@ -1802,21 +1897,261 @@ class PlayerPage(QWidget):
             self.v.main.eng.move_scratch(da / 280.0)
 
     def mouseReleaseEvent(self, e):
+        if self._pitch_drag and e.button() == Qt.LeftButton:
+            self._pitch_drag = False
+            self.unsetCursor()
+            self._fader_update()
+            return
         if self._scratch and e.button() == Qt.LeftButton:
             self._scratch = False
             self.v.main.eng.end_scratch()
             self.unsetCursor()
 
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and self._edge_hit(e.position()):
+            self.toggle_fader()
+        elif e.button() == Qt.LeftButton and self._fader_hit(e.position()):
+            self.reset_pitch()
+        else:
+            super().mouseDoubleClickEvent(e)
+
+    def leaveEvent(self, e):
+        self._edge_probe(QPointF(-9999.0, -9999.0))
+        super().leaveEvent(e)
+
+    # ---------- фейдер скорости (питч, как на виниловом проигрывателе)
+    def fader_rect(self):
+        cx, cy, size, ty, aw = self.params()
+        pw = 54.0
+        ph = max(180.0, min(size * 1.12, self.height() - 60.0))
+        x = aw - pw - 30.0 + (1.0 - self._ft) * 26.0  # выезжает справа
+        y = max(16.0, min(self.height() - ph - 16.0, cy - ph / 2.0))
+        return QRectF(x, y, pw, ph)
+
+    def _fader_track(self):
+        r = self.fader_rect()
+        return r, r.left() + 17.0, r.top() + 14.0, r.bottom() - 14.0
+
+    def _pitch_to_y(self, val):
+        r, sx, y0, y1 = self._fader_track()
+        return y0 + (100.0 - val) / 200.0 * (y1 - y0)
+
+    def _y_to_pitch(self, y):
+        r, sx, y0, y1 = self._fader_track()
+        val = 100.0 - (y - y0) / max(1.0, y1 - y0) * 200.0
+        val = max(-100.0, min(100.0, val))
+        if abs(val) < PITCH_SNAP:  # ползунок «цепляется» только за ноль
+            val = 0.0
+        return round(val, 1)
+
+    def _cap_rect(self):
+        r, sx, y0, y1 = self._fader_track()
+        return QRectF(sx - 17.0, self._pitch_to_y(self._pitch) - 11.0, 34.0, 22.0)
+
+    def _fader_hit(self, pos):
+        if self.v.chrome < 0.5 or not self._fopen or self._ft < 0.9:
+            return False
+        r, sx, y0, y1 = self._fader_track()
+        box = QRectF(r.left() - 6.0, r.top() - 6.0, r.width() + 12.0, r.height() + 12.0)
+        return box.contains(pos) and (y0 - 14.0) <= pos.y() <= (y1 + 14.0)
+
+    def _fader_region(self):
+        cx, cy, size, ty, aw = self.params()
+        r = self.fader_rect()
+        top = min(r.top(), cy - 64.0) - 34.0
+        bot = max(r.bottom(), cy + 64.0) + 34.0
+        return QRectF(aw - 190.0, top, 194.0, bot - top).toAlignedRect()
+
+    def _fader_update(self):
+        self.update(self._fader_region())
+
+    # ---------- кнопка у края (показать / спрятать фейдер)
+    def _btn_center(self):
+        cx, cy, size, ty, aw = self.params()
+        r = self.fader_rect()
+        t = self._ft
+        return QPointF(lerp(aw - 22.0, aw - 110.0, t), lerp(cy, r.center().y(), t))
+
+    def _edge_zone(self):
+        c = self._btn_center()
+        return QRectF(c.x() - 24.0, c.y() - 62.0, 48.0, 124.0)
+
+    def _edge_hit(self, pos):
+        return self.v.chrome >= 0.5 and self._edge_zone().contains(pos)
+
+    def _set_eh(self, x):
+        self._edge_hov = x
+        self._fader_update()
+
+    def _edge_probe(self, pos):
+        on = self._edge_hit(pos)
+        if on == self._edge_on:
+            return
+        self._edge_on = on
+        animate(self, 'eh', self._edge_hov, 1.0 if on else 0.0, 160 if on else 240, on_value=self._set_eh)
+        if not (self._scratch or self._pitch_drag):
+            if on:
+                self.setCursor(Qt.PointingHandCursor)
+            else:
+                self.unsetCursor()
+
+    def toggle_fader(self):
+        self._fopen = not self._fopen
+        animate(self, 'fader', self._ft, 1.0 if self._fopen else 0.0, 300, QEasingCurve.OutCubic,
+                on_value=self._set_ft)
+
+    def _set_ft(self, x):
+        self._ft = x
+        self._fader_update()
+        self._edge_probe(QPointF(self.mapFromGlobal(QCursor.pos())))  # кнопка уехала из-под курсора
+
+    def _fader_grab(self, pos):
+        if not self._fader_hit(pos):
+            return False
+        a = self.__dict__.get('_anims', {}).get('pitch')
+        if a is not None:
+            a.dead = True
+        cap = self._cap_rect()
+        self._pitch_off = pos.y() - cap.center().y() if cap.contains(pos) else 0.0
+        self._pitch_drag = True
+        self.setCursor(Qt.SizeVerCursor)
+        self.set_pitch(self._y_to_pitch(pos.y() - self._pitch_off))
+        return True
+
+    def set_pitch(self, val):
+        self._pitch = max(-100.0, min(100.0, float(val)))
+        self.v.main.eng.speed = 1.0 + self._pitch / 100.0
+        self._fader_update()
+
+    def reset_pitch(self):
+        a = self.__dict__.get('_anims', {}).get('pitch')
+        if a is not None:
+            a.dead = True
+        if self._pitch == 0.0:
+            return
+        animate(self, 'pitch', self._pitch, 0.0, 260, QEasingCurve.OutCubic, on_value=self.set_pitch)
+
+    def _paint_fader(self, p):
+        v = self.v
+        a = max(0.0, min(1.0, v.chrome))
+        if a < 0.01:
+            return
+        acc = v.accent_light()
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._ft > 0.01:
+            self._paint_strip(p, a * self._ft, acc)
+        if self._edge_hov > 0.01:
+            self._paint_edge_btn(p, a * self._edge_hov, acc)
+        p.restore()
+
+    def _paint_strip(self, p, op, acc):
+        v = self.v
+        r, sx, y0, y1 = self._fader_track()
+        p.save()
+        p.setOpacity(op)
+        # прорезь
+        p.setPen(QPen(QColor(210, 202, 226, 44), 1))
+        p.setBrush(QColor(8, 7, 11, 235))
+        p.drawRoundedRect(QRectF(sx - 2.5, y0 - 5.0, 5.0, (y1 - y0) + 10.0), 2.5, 2.5)
+        # «+» и «−»
+        p.setFont(QFont(FONT, 8))
+        p.setPen(COL_SUB)
+        p.drawText(QRectF(sx - 10, y0 - 22, 20, 14), Qt.AlignCenter, '+')
+        p.drawText(QRectF(sx - 10, y1 + 8, 20, 14), Qt.AlignCenter, '\u2212')
+        # риски: -100 -75 -50 -25 0 25 50 75 100
+        tf = QFont(FONT, 6)
+        for val in (-100, -75, -50, -25, 0, 25, 50, 75, 100):
+            y = self._pitch_to_y(val)
+            major = val % 50 == 0
+            ln = 11.0 if val == 0 else (8.0 if major else 5.0)
+            col = acc if val == 0 else QColor(200, 194, 218, 160 if major else 95)
+            p.setPen(QPen(col, 1.4 if val == 0 else 1.0))
+            p.drawLine(QPointF(sx - 6.0 - ln, y), QPointF(sx - 6.0, y))
+            p.drawLine(QPointF(sx + 6.0, y), QPointF(sx + 6.0 + ln, y))
+            if major:
+                p.setFont(tf)
+                p.setPen(acc if val == 0 else COL_SUB)
+                p.drawText(QRectF(sx + 20.0, y - 6.0, 20.0, 12.0), Qt.AlignLeft | Qt.AlignVCenter, str(abs(val)))
+        # ползунок: потёртая заливка акцентом, как у кнопок программы
+        cap = self._cap_rect()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 110))
+        p.drawRoundedRect(cap.translated(0, 2.0), 2.5, 2.5)
+        p.setOpacity(op * 0.92)
+        paint_textured_fill(p, cap, v.accent, seed=61, strength=1.1, fade_right=False)
+        p.setOpacity(op)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(with_alpha(acc, 190 if self._pitch_drag else 130), 1.0))
+        p.drawRoundedRect(cap.adjusted(0.5, 0.5, -0.5, -0.5), 2.5, 2.5)
+        cyc = cap.center().y()
+        p.setPen(QPen(QColor(0, 0, 0, 70), 1))
+        for d in (-6.0, 6.0):
+            p.drawLine(QPointF(cap.left() + 5.0, cyc + d), QPointF(cap.right() - 5.0, cyc + d))
+        p.setPen(QPen(with_alpha(acc, 100 if self._pitch_drag else 58), 4.0))
+        p.drawLine(QPointF(cap.left() + 3.0, cyc), QPointF(cap.right() - 3.0, cyc))
+        p.setPen(QPen(QColor(246, 242, 255), 1.6))
+        p.drawLine(QPointF(cap.left() + 3.0, cyc), QPointF(cap.right() - 3.0, cyc))
+        p.restore()
+
+    def _paint_edge_btn(self, p, op, acc):
+        c = self._btn_center()
+        sxf = 1.0 - 2.0 * self._ft  # «<» плавно разворачивается в «>»
+        if abs(sxf) < 0.05:
+            sxf = 0.05
+        p.save()
+        p.translate(c)
+        p.scale(sxf, 1.0)
+        path = QPainterPath()
+        path.moveTo(7.0, -23.0)
+        path.lineTo(-7.0, 0.0)
+        path.lineTo(7.0, 23.0)
+        st = QPainterPathStroker()
+        st.setWidth(3.4)
+        st.setCapStyle(Qt.RoundCap)
+        st.setJoinStyle(Qt.RoundJoin)
+        body = st.createStroke(path)
+        p.setOpacity(op)
+        p.setBrush(Qt.NoBrush)
+        for w, al in ((9.0, 20), (5.5, 38)):  # мягкое свечение акцентом
+            pen = QPen(with_alpha(acc, al), w)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawPath(path)
+        p.setClipPath(body)
+        p.setOpacity(op * 0.8)
+        p.fillPath(body, QColor(240, 236, 250, 120))
+        # потёртая белая текстура программы по контуру стрелки
+        paint_textured_fill(p, QRectF(-9.0, -25.0, 18.0, 50.0), QColor(246, 242, 255), seed=77,
+                            strength=1.25, fade_right=False)
+        p.restore()
+
     def wheelEvent(self, e):
+        self.v._last_move = time.perf_counter()
         m = self.v.main
         m.vol.setValue(m.vol.value() + (3 if e.angleDelta().y() > 0 else -3))
+
+    def _size_for(self, aw, ah):
+        return max(120.0, min((ah - 96) / 1.48, aw * (0.64 if self.v.compact else 0.42)))
+
+    def _build_size(self):
+        """Размер, под который собираются кэши обложки: считается по ЦЕЛЕВОЙ раскладке,
+        пока интерфейс выезжает/уезжает, чтобы не пересобирать текстуры на каждом кадре."""
+        v = self.v
+        W, H = v.width(), v.height()
+        want = v.chrome_want
+        sw = 0 if v.compact else int(Sidebar.WIDTH * want)
+        aw = max(120.0, max(10, W - sw) - v.side_shift())
+        ah = max(160.0, float(max(10, H - v._content_top(want))))
+        return self._size_for(aw, ah)
 
     def params(self):
         v = self.v
         W, H = self.width(), self.height()
         aw = max(120.0, W - v.side_shift())
         ah = max(160.0, float(H))
-        size = max(120.0, min((ah - 96) / 1.48, aw * (0.64 if v.compact else 0.42)))
+        size = self._size_for(aw, ah)
         cx = aw / 2.0
         cy = (ah - (1.48 * size + 84)) / 2.0 + 0.70 * size
         return cx, cy, size, cy + 0.78 * size, aw
@@ -1853,7 +2188,7 @@ class PlayerPage(QWidget):
         pix = self.v.cover
         if pix is None or pix.isNull() or not self.isVisible():
             return
-        size = self.params()[2]
+        size = self._build_size()
         self._cover(pix, size, 0.0)
         self._cover(pix, size, 1.0)
         self._warm_key = self._warm_want(size)
@@ -1967,9 +2302,9 @@ class PlayerPage(QWidget):
         sw = sh.width() / sh.devicePixelRatio()
         p.save()
         p.setOpacity(alpha)
-        p.drawPixmap(QPointF(cx - sw / 2, cy - sw / 2), sh)
         p.translate(cx, cy)
         p.scale(k, k)
+        p.drawPixmap(QPointF(-sw / 2, -sw / 2), sh)
         if vin > 0.01:
             d = self._disc(size)
             dd = d.width() / d.devicePixelRatio()
@@ -2047,11 +2382,12 @@ class PlayerPage(QWidget):
                     pen.setColor(with_alpha(al, 45 + 155 * (b + 0.5) / 6))
                     p.setPen(pen)
                     p.drawLines([QLineF(X0[i], Y0[i], X1[i], Y1[i]) for i in idxs])
-            k = 1 + 0.028 * min(1.0, spec.bass * 1.5)
+            bs = self._build_size()
+            k = (1 + 0.028 * min(1.0, spec.bass * 1.5)) * (size / bs)
             t = v.trans
             if t < 1.0 and v.prev_cover is not None:
-                self.draw_cover(p, v.prev_cover, cx - t * size * 0.22, cy, size, 1 - t, k)
-            self.draw_cover(p, v.cover, cx + (1 - t) * size * 0.22, cy, size,
+                self.draw_cover(p, v.prev_cover, cx - t * size * 0.22, cy, bs, 1 - t, k)
+            self.draw_cover(p, v.cover, cx + (1 - t) * size * 0.22, cy, bs,
                             t if v.prev_cover is not None else 1.0, k)
             self._cover_rect = QRectF(cx - size / 2, cy - size / 2, size, size)
         maxw = min(760.0, aw * 0.82)
@@ -2067,8 +2403,10 @@ class PlayerPage(QWidget):
             a = t if v.prev_cover is not None else 1.0
             self._text(p, v.title, f1, QRectF(cx - maxw / 2, ty + dy, maxw, 40), COL_TEXT, a, True)
             self._text(p, v.sub, f2, QRectF(cx - maxw / 2, ty + 38 + dy, maxw, 26), COL_SUB, a)
+        if er.intersects(self._fader_region()):
+            self._paint_fader(p)
         p.end()
-        if self._warm_key != self._warm_want(size) and not self._warm_timer.isActive():
+        if self._warm_key != self._warm_want(self._build_size()) and not self._warm_timer.isActive():
             self._warm_timer.start(250)
         clock().note_paint((time.perf_counter() - t0) * 1000.0)
 
@@ -2617,6 +2955,7 @@ class ShelfPage(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBar(ScrollBar(v, self))
         self.content = ShelfContent(v)
         self.setWidget(self.content)
         self.content.setAutoFillBackground(False)
@@ -2674,6 +3013,7 @@ class SettingsPage(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBar(ScrollBar(v, self))
         self.inner = QWidget()
         self.setWidget(self.inner)  # setWidget включает заливку серым — отключаем уже после него
         self.inner.setAutoFillBackground(False)
@@ -2784,7 +3124,7 @@ class SettingsPage(QScrollArea):
         lay.addLayout(row_l)
 
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.0.0 by Phrq')
+        self.lbl_ver = QLabel('v1.0.1 by Phrq')
         self.lbl_ver.setAlignment(Qt.AlignCenter)
         self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
         lay.addWidget(self.lbl_ver)
@@ -2862,6 +3202,7 @@ class SearchOverlay(QWidget):
         row.addWidget(self.edit, 1)
         row.addWidget(self.chk)
         self.list = QListWidget()
+        self.list.setVerticalScrollBar(ScrollBar(v, self.list))
         self.list.itemActivated.connect(self._pick)
         self.list.itemClicked.connect(self._pick)
         lay.addLayout(row)
@@ -2982,6 +3323,7 @@ class ImmersiveView(QWidget):
     _acc_rows = 0.0
     _latency = 0
     show_fps = False
+    chrome_want = 1.0
 
     def __init__(self, main, lib):
         super().__init__()
@@ -3070,6 +3412,7 @@ class ImmersiveView(QWidget):
         tb.b_play.clicked.connect(main.toggle_play)
         tb.b_next.clicked.connect(lambda: main.next_track())
         tb.b_shuf.clicked.connect(self._shuffle)
+        tb.b_shuf.setChecked(main.shuffle)
         tb.b_rep.clicked.connect(main.toggle_repeat)
         tb.b_fav.clicked.connect(lambda: main.toggle_fav())
         tb.b_focus.clicked.connect(self.toggle_focus)
@@ -3164,6 +3507,12 @@ class ImmersiveView(QWidget):
         else:
             super().keyPressEvent(e)
 
+    def event(self, e):
+        # нажатие любой клавиши (в т.ч. горячей) «будит» скрытый интерфейс
+        if e.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            self._last_move = time.perf_counter()
+        return super().event(e)
+
     def paintEvent(self, e):
         t0 = time.perf_counter()
         p = QPainter(self)
@@ -3194,8 +3543,8 @@ class ImmersiveView(QWidget):
         clock().note_paint((time.perf_counter() - t0) * 1000.0)
 
     # ---------- раскладка
-    def _content_top(self):
-        c = self.chrome
+    def _content_top(self, c=None):
+        c = self.chrome if c is None else c
         cn_h = 36 if self.compact else 0
         tb_h = TopBar.HEIGHT_COMPACT if self.compact else TopBar.HEIGHT
         return int((cn_h + tb_h) * c)
@@ -3524,8 +3873,8 @@ class ImmersiveView(QWidget):
             paths = self.tracks_of(item)
         if not paths:
             return
-        if shuffle and not m.shuffle:
-            m.b_shuf.setChecked(True)
+        if bool(shuffle) != bool(m.shuffle):
+            m.b_shuf.setChecked(bool(shuffle))
             m.toggle_shuffle()
         start = random.choice(paths) if m.shuffle else paths[0]
         m.set_playlist(paths, start)
@@ -3783,7 +4132,7 @@ class ImmersiveView(QWidget):
         fav = bool(m.cur) and m.cur in m.favs
         if fav != tb.b_fav.isChecked():
             tb.b_fav.setChecked(fav)
-        q = tuple(m.queue)
+        q = (tuple(m.queue), tuple(m.order), m.opos)
         if q != self._q:
             self._q = q
             self._refresh_queue()
@@ -3820,18 +4169,25 @@ class ImmersiveView(QWidget):
                 self.spin = 140.0 * e.rate
                 self.angle = (self.angle + self.spin * dt) % 360
             elif self.vinyl and e.vinyl_brake:
-                self.spin = 140.0 * e.rate
+                self.spin = 140.0 * e.rate * e.spd
                 self.angle = (self.angle + self.spin * dt) % 360
             else:
-                self.spin += ((140.0 if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
+                self.spin += ((140.0 * e.spd if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
                 self.angle = (self.angle + self.spin * dt) % 360
         now = time.perf_counter()
         pos = QCursor.pos()
-        if pos != self._last_mouse:
-            self._last_mouse, self._last_move = pos, now
+        active_win = self.isActiveWindow()
+        if abs(pos.x() - self._last_mouse.x()) + abs(pos.y() - self._last_mouse.y()) >= 3:
+            self._last_mouse = pos
+            # движение засчитывается, только если окно активно и курсор над ним (второй монитор не будит)
+            if active_win and self.rect().contains(self.mapFromGlobal(pos)):
+                self._last_move = now
+        if active_win and QApplication.mouseButtons() != Qt.NoButton:
+            self._last_move = now  # зажатая кнопка (перемотка, фейдер) — не AFK
         want = 1.0
         if self.focus and now - self._last_move > 3.0 and not self.search.isVisible() and self.side_t < 0.05:
             want = 0.0
+        self.chrome_want = want
         moving = abs(self.chrome - want) > 0.003
         if moving:
             self.chrome += (want - self.chrome) * (1.0 - math.exp(-dt * 7.0))
@@ -3842,6 +4198,8 @@ class ImmersiveView(QWidget):
         if self.chrome < 0.05:
             if self.cursor().shape() != Qt.BlankCursor:
                 self.setCursor(Qt.BlankCursor)
+            if self.player.testAttribute(Qt.WA_SetCursor):
+                self.player.unsetCursor()
         elif self.cursor().shape() == Qt.BlankCursor:
             self.unsetCursor()
         dur, ps = e.duration(), e.position()

@@ -80,7 +80,7 @@ QSlider::handle:horizontal { background: #cfc5e3; width: 10px; height: 10px; mar
 QSlider::groove:vertical { width: 3px; background: #262230; border-radius: 1px; }
 QSlider::handle:vertical { background: #cfc5e3; width: 10px; height: 10px; margin: 0 -4px; border-radius: 5px; }
 QScrollBar:vertical { background: transparent; width: 8px; } QScrollBar::handle:vertical { background: #2c2738; border-radius: 2px; min-height: 30px; }
-QScrollBar::add-line, QScrollBar::sub-line { height: 0; } QScrollBar:horizontal { height: 0; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; } QScrollBar::add-page, QScrollBar::sub-page { background: none; } QScrollBar:horizontal { height: 0; }
 QCheckBox::indicator { width: 14px; height: 14px; border-radius: 2px; background: #16131d; border: 1px solid #352e45; }
 QCheckBox::indicator:checked { background: #7d65ad; border-color: #a68ed4; }
 QMenu { background: #0e0c13; border: 1px solid #2c2738; padding: 4px 0; } QMenu::item { padding: 7px 22px; color: #ddd8e6; } QMenu::item:selected { background: #3a2d54; color: #ffffff; }
@@ -109,6 +109,8 @@ class Engine:
         self.playing = False
         self.ended = False
         self.rate = 0.0
+        self.speed = 1.0  # множитель скорости с фейдера: 0…2, 1.0 = норма
+        self.spd = 1.0  # сглаженное значение speed (внутреннее)
         self.vinyl_brake = False
         self.brake_down = 2.5
         self.brake_up = 12.0
@@ -207,7 +209,13 @@ class Engine:
                     out.fill(0)
                     return
 
-                if self.playing and (self.rate >= 0.999 or self.brake_up <= 0):
+                spd0 = self.spd
+                spd1 = spd0 + (self.speed - spd0) * 0.5
+                if abs(spd1 - self.speed) < 0.0005:
+                    spd1 = self.speed
+                self.spd = spd1
+
+                if self.playing and (self.rate >= 0.999 or self.brake_up <= 0) and spd0 == 1.0 and spd1 == 1.0:
                     self.rate = 1.0
                     p = int(self.pos)
                     chunk = d[p:p + frames]
@@ -234,6 +242,8 @@ class Engine:
                         if next_rate > 0.999:
                             next_rate = 1.0
 
+                    if spd0 != 1.0 or spd1 != 1.0:
+                        rates = rates * (np.linspace(spd0, spd1, frames) if spd0 != spd1 else spd1)
                     offsets = np.cumsum(rates) - rates
                     positions = self.pos + offsets
                     valid = positions < (total - 1)
@@ -246,7 +256,7 @@ class Engine:
                         s0 = d[idx].astype(np.float64)
                         s1 = d[idx + 1].astype(np.float64)
                         samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
-                        if target == 0.0:
+                        if target == 0.0 or spd0 < 0.12 or spd1 < 0.12:
                             samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
                         buf[:n] = samples
 
@@ -258,33 +268,6 @@ class Engine:
                             self.playing = False
                             self.ended = True
                         self.rate = 0.0
-
-            if self.eq_on:
-
-                offsets = np.cumsum(rates) - rates
-                positions = self.pos + offsets
-                valid = positions < (total - 1)
-                n = int(np.count_nonzero(valid))
-
-                if n > 0:
-                    pos_v = positions[:n]
-                    idx = pos_v.astype(np.int64)
-                    frac = (pos_v - idx)[:, None]
-                    s0 = d[idx].astype(np.float64)
-                    s1 = d[idx + 1].astype(np.float64)
-                    samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
-                    if target == 0.0:
-                        samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
-                    buf[:n] = samples
-
-                self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
-                self.rate = next_rate
-
-                if n < frames:
-                    if self.playing:
-                        self.playing = False
-                        self.ended = True
-                    self.rate = 0.0
 
             if self.eq_on:
                 buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
@@ -616,7 +599,8 @@ class Main(QMainWindow):
             self.load_root(r)
             c = self.st.get('cur')
             if c and c in self.items:
-                self.set_playlist(self.siblings(self.items[c]), c)
+                pl = [p for p in self.st.get('playlist', []) if p in self.items]
+                self.set_playlist(pl if c in pl else self.siblings(self.items[c]), c)
                 self.play_path(c, push=False, from_pos=self.st.get('pos', 0.0), autoplay=False)
         elif r:
             QTimer.singleShot(700, lambda: self.statusBar().showMessage(
@@ -652,7 +636,7 @@ class Main(QMainWindow):
     def save_state(self):
         d = dict(root=self.root, cur=self.cur, pos=self.eng.position(), volume=self.vol.value(),
                  eq_on=self.eq_on.isChecked(), gains=[s.value() for s in self.eq_sliders],
-                 shuffle=self.shuffle, repeat=self.repeat, favs=sorted(self.favs),
+                 shuffle=self.shuffle, repeat=self.repeat, playlist=self.playlist, favs=sorted(self.favs),
                  heard=sorted(self.heard), fsize=self.lyrics.fsize,
                  vinyl=self.imm.vinyl, lang=i18n.LANG,
                  grunge=self.imm.grunge,
@@ -1317,8 +1301,11 @@ class Main(QMainWindow):
         if self.opos + 1 < len(self.order):
             self.opos += 1
         elif self.repeat == 2:
-            if self.shuffle:
+            if self.shuffle and len(self.order) > 1:
+                last = self.order[self.opos]
                 random.shuffle(self.order)
+                if self.order[0] == last:
+                    self.order[0], self.order[-1] = self.order[-1], self.order[0]
             self.opos = 0
         else:
             if auto:
