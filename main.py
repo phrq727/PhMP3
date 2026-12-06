@@ -26,8 +26,10 @@ import i18n
 from i18n import tr
 import ui_immersive
 from ui_immersive import ImmersiveView
+from video_vhs import VIDEO, is_video, decode_video_audio, video_duration, video_thumb_image
 
 AUDIO = {'.mp3', '.flac', '.ogg', '.wav'}
+MEDIA = AUDIO | VIDEO
 PATH, KIND = Qt.UserRole, Qt.UserRole + 1
 STATE_FILE = i18n.STATE_FILE
 DEFAULT_FONT_FILE = 'font.ttf'
@@ -42,9 +44,9 @@ def resource(rel):
 
 def default_font_path():
     for cand in (
-        resource(DEFAULT_FONT_FILE),
         resource(os.path.join('assets', DEFAULT_FONT_FILE)),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_FONT_FILE),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', DEFAULT_FONT_FILE),
+        resource(DEFAULT_FONT_FILE),
     ):
         if os.path.isfile(cand):
             return cand
@@ -67,8 +69,8 @@ QTreeWidget, QListWidget, QTextEdit, QLineEdit, QComboBox { background: #100e15;
 QTreeWidget::item { padding: 4px; } QTreeWidget::item:selected, QListWidget::item:selected { background: #3e3059; border-radius: 2px; }
 QTreeWidget::item:hover, QListWidget::item:hover { background: #1a1722; }
 QLineEdit:focus { border: 1px solid #7d65ad; }
-QPushButton { background: #16131d; border: 1px solid #282334; border-radius: 3px; padding: 6px 10px; }
-QPushButton:hover { background: #221d2d; border-color: #463a61; } QPushButton:checked { background: #4b3970; color: white; border-color: #8269b5; }
+QPushButton { background: #16131d; border: none; border-radius: 3px; padding: 6px 10px; }
+QPushButton:hover { background: #221d2d; } QPushButton:checked { background: #4b3970; color: white; }
 QPushButton#play { background: #e6e1f0; border: none; border-radius: 20px; min-width: 42px; min-height: 42px; }
 QPushButton#play:hover { background: #ffffff; }
 QPushButton#flat { font-size: 15px; padding: 4px 8px; }
@@ -317,6 +319,15 @@ class Engine:
                 if not self.playing:
                     self.rate = 0.0
 
+    def play_from_start(self):
+        with self.lock:
+            if self.data is not None:
+                self.pos = 0.0
+                self.ended = False
+                self.zi = np.zeros((10, 2, 2))
+                self.rate = 1.0
+                self.playing = True
+
     def position(self):
         return self.pos / self.sr
 
@@ -326,16 +337,27 @@ class Engine:
 
 class Loader(QObject):
     done = Signal(int, object, str)
+    thumb = Signal(int, object)
 
-    def load(self, token, path, sr):
+    def load(self, token, path, sr, want_thumb=False):
         def work():
             try:
-                with open(path, 'rb') as f:
-                    raw = f.read()
-                dec = miniaudio.decode(raw, output_format=miniaudio.SampleFormat.SIGNED16,
-                                       nchannels=2, sample_rate=sr)
-                arr = np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
-                self.done.emit(token, arr, '')
+                if is_video(path):
+                    arr = decode_video_audio(path, sr)
+                    self.done.emit(token, arr, '')
+                    if want_thumb:
+                        img = video_thumb_image(path)
+                        if img is not None:
+                            self.thumb.emit(token, img)
+                else:
+                    with open(path, 'rb') as f:
+                        raw = f.read()
+                    dec = miniaudio.decode(raw, output_format=miniaudio.SampleFormat.SIGNED16,
+                                           nchannels=2, sample_rate=sr)
+                    arr = np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
+                    self.done.emit(token, arr, '')
+            except ImportError:
+                self.done.emit(token, None, tr('Для видео нужен пакет PyAV (pip install av)'))
             except Exception as e:
                 if isinstance(e, OSError) and not os.path.exists(path):
                     msg = tr('файл не найден')
@@ -377,6 +399,8 @@ def read_duration(path):
             return float(getattr(f.info, 'length', 0.0) or 0.0)
     except Exception:
         pass
+    if is_video(path):
+        return video_duration(path)
     return 0.0
 
 
@@ -386,7 +410,7 @@ def find_cover_file(path):
         names = {n.lower(): n for n in os.listdir(d)}
     except OSError:
         return None
-    for c in ('cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png', 'front.jpg'):
+    for c in ('cover.jpg', 'cover.jpeg', 'cover.png', 'cover.gif', 'folder.jpg', 'folder.png', 'folder.gif', 'front.jpg'):
         if c in names:
             return os.path.join(d, names[c])
     return None
@@ -560,10 +584,13 @@ class Main(QMainWindow):
         self.eng = Engine()
         self.loader = Loader()
         self.loader.done.connect(self.on_loaded)
+        self.loader.thumb.connect(self.on_thumb)
         self.st = self.load_state()
         self.font_family, self.font_file, self.font_custom = 'Segoe UI', '', False
         self._init_font()
         self.favs, self.heard = set(self.st.get('favs', [])), set(self.st.get('heard', []))
+        ao = self.st.get('album_order', {})
+        self.album_order = dict(ao) if isinstance(ao, dict) else {}
         self.items, self.lcache = {}, {}
         self.playlist, self.order, self.opos = [], [], 0
         self.queue, self.history = [], []
@@ -638,10 +665,11 @@ class Main(QMainWindow):
                  eq_on=self.eq_on.isChecked(), gains=[s.value() for s in self.eq_sliders],
                  shuffle=self.shuffle, repeat=self.repeat, playlist=self.playlist, favs=sorted(self.favs),
                  heard=sorted(self.heard), fsize=self.lyrics.fsize,
-                 vinyl=self.imm.vinyl, lang=i18n.LANG,
+                 vinyl=self.imm.vinyl, auto_vhs=self.imm.auto_vhs, lang=i18n.LANG,
                  grunge=self.imm.grunge,
                  font=self.font_family, font_file=self.font_file, font_custom=self.font_custom,
                  shelf_scale=self.imm.shelf_scale,
+                 album_order=self.album_order,
                  win_pos=self._capture_win_pos())
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -662,6 +690,8 @@ class Main(QMainWindow):
                 self.eng.stream.stop()
         except Exception:
             pass
+        if hasattr(self, 'imm'):
+            self.imm.vhs.close()
         srv = getattr(self, 'single', None)
         if srv is not None:
             srv.close()
@@ -806,6 +836,7 @@ class Main(QMainWindow):
                         ('Ctrl+L', self.toggle_fav), ('Ctrl+M', self.toggle_mini),
                         ('Ctrl+F', self.focus_search),
                         ('Ctrl+O', self.choose_root),
+                        ('Ctrl+Z', lambda: self.imm.fs_undo()),
                         ('F5', self.reload_root)]:
             QShortcut(QKeySequence(key), self, activated=fn)
         QShortcut(QKeySequence('F11'), self, activated=self.toggle_focus)
@@ -995,7 +1026,7 @@ class Main(QMainWindow):
         except OSError:
             return 0
         dirs = sorted([e for e in es if e.is_dir() and e.name.lower() != LYR_DIR], key=lambda e: nat(e.name))
-        files = sorted([e for e in es if e.is_file() and os.path.splitext(e.name)[1].lower() in AUDIO],
+        files = sorted([e for e in es if e.is_file() and os.path.splitext(e.name)[1].lower() in MEDIA],
                        key=lambda e: nat(e.name))
         n = 0
         for d in dirs:
@@ -1006,7 +1037,7 @@ class Main(QMainWindow):
             it.setIcon(0, self.ico_dir)
             parent.addChild(it)
             c = self.build(it, d.path)
-            if c == 0:
+            if c == 0 and d.name.startswith(('.', '$')):
                 parent.removeChild(it)
             n += c
         for f in files:
@@ -1052,6 +1083,60 @@ class Main(QMainWindow):
         self.lcache.pop(p, None)
         self.statusBar().showMessage(tr('Текст сохранён') if text else tr('Текст удалён'), 2500)
         return True
+
+    def remap_paths(self, fn):
+        """Подменяет пути (после переноса / переименования) в избранном, плейлисте, очереди и истории."""
+        self.favs = {fn(p) for p in self.favs}
+        self.heard = {fn(p) for p in self.heard}
+        self.playlist = [fn(p) for p in self.playlist]
+        self.queue = [fn(p) for p in self.queue]
+        self.history = [fn(p) for p in self.history]
+        if self.cur:
+            self.cur = fn(self.cur)
+        if self.album_order:
+            new_ord = {}
+            for par, names in self.album_order.items():
+                np_ = fn(par)
+                np_key = os.path.normcase(os.path.normpath(np_))
+                out = []
+                for nm in names:
+                    nc = fn(os.path.join(par, nm))
+                    if os.path.normcase(os.path.normpath(os.path.dirname(nc))) == np_key:
+                        bn = os.path.basename(nc)
+                        if bn not in out:
+                            out.append(bn)
+                if out:
+                    new_ord[np_key] = out
+            self.album_order = new_ord
+        self.refresh_queue()
+
+    def forget_paths(self, pred):
+        """Убирает удалённые файлы из очереди и плейлиста; если играл удалённый трек — включает следующий."""
+        gone = bool(self.cur) and pred(self.cur)
+        nxt = None
+        if gone and self.playlist:
+            i = self.playlist.index(self.cur) if self.cur in self.playlist else -1
+            after = [p for p in self.playlist[i + 1:] if not pred(p)] + \
+                    [p for p in self.playlist[:max(i, 0)] if not pred(p)]
+            nxt = after[0] if after else None
+        playing = self.eng.playing
+        self.queue = [p for p in self.queue if not pred(p)]
+        self.history = [p for p in self.history if not pred(p)]
+        self.playlist = [p for p in self.playlist if not pred(p)]
+        self.refresh_queue()
+        if not gone:
+            self.rebuild_order(self.cur)
+        elif nxt:
+            self.rebuild_order(nxt)
+            self.play_path(nxt, push=False, autoplay=playing)
+        else:
+            self.token += 1
+            self.eng.playing = False
+            self.eng.clear()
+            self.cur = None
+            self.rebuild_order(None)
+            self.lbl_title.setText(tr('Выбери папку и трек'))
+            self.lbl_sub.setText('')
 
     def apply_filter(self):
         q = self.search.text().strip().lower()
@@ -1190,6 +1275,18 @@ class Main(QMainWindow):
         self.refresh_queue()
 
     # ---------- воспроизведение
+    def video_mode_active(self):
+        return bool(hasattr(self, 'imm') and self.imm.vhs.is_video_mode())
+
+    def on_thumb(self, token, img):
+        if token != self.token or img is None:
+            return
+        pm = QPixmap.fromImage(img)
+        if not pm.isNull():
+            self.cover_pix = pm
+            if hasattr(self, 'imm'):
+                self.imm.refresh_current_cover()
+
     def play_path(self, p, push=True, from_pos=0.0, autoplay=True):
         if push and self.cur and self.cur != p:
             self.history = (self.history + [self.cur])[-200:]
@@ -1199,8 +1296,9 @@ class Main(QMainWindow):
         self.eng.clear()
         self.pending = (from_pos, autoplay)
         self.marked = False
+        self._has_real_cover = False
         self.update_track_ui(p)
-        self.loader.load(self.token, p, self.eng.sr)
+        self.loader.load(self.token, p, self.eng.sr, want_thumb=is_video(p) and not self._has_real_cover)
 
     def on_loaded(self, token, arr, err):
         if token != self.token:
@@ -1213,6 +1311,10 @@ class Main(QMainWindow):
             return
         self._fails = 0
         self.eng.set_data(arr)
+        if is_video(self.cur) and hasattr(self, 'imm') and self.imm.vhs.hold_audio():
+            self.imm.vhs.on_audio_ready(autoplay=self.pending[1])
+            self.upd_play()
+            return
         if self.pending[0] > 0:
             self.eng.seek(self.pending[0])
         self.eng.playing = self.pending[1]
@@ -1275,7 +1377,8 @@ class Main(QMainWindow):
             cf = find_cover_file(p)
             if cf:
                 pm = QPixmap(cf)
-        self.cover_pix = pm if not pm.isNull() else placeholder()
+        self._has_real_cover = not pm.isNull()
+        self.cover_pix = pm if self._has_real_cover else placeholder()
         self.update_cover()
         self.lyrics.set_text(self.lyrics_text(p))
         self.upd_fav()
@@ -1336,6 +1439,8 @@ class Main(QMainWindow):
     def prev_track(self):
         if self.eng.position() > 3 or not self.history:
             self.eng.seek(0)
+            if hasattr(self, 'imm'):
+                self.imm.vhs.on_seek_pulse(-5)
             return
         p = self.history.pop()
         self.play_path(p, push=False)
@@ -1343,6 +1448,8 @@ class Main(QMainWindow):
     def seek_rel(self, d):
         if self.eng.data is not None:
             self.eng.seek(self.eng.position() + d)
+            if hasattr(self, 'imm'):
+                self.imm.vhs.on_seek_pulse(d)
 
     def seek_release(self):
         d = self.eng.duration()
@@ -1474,7 +1581,9 @@ class Main(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def _mouse_back(self):
-        if self.imm.search.isVisible() and self.imm.search.t > 0.05:
+        if self.imm.shortcuts.isVisible() and self.imm.shortcuts.t > 0.05:
+            self.imm.shortcuts.close_()
+        elif self.imm.search.isVisible() and self.imm.search.t > 0.05:
             self.imm.search.close_()
         else:
             self.imm.back()
@@ -1693,7 +1802,10 @@ class Main(QMainWindow):
         self.update_cover()
 
     def show_help(self):
-        QMessageBox.information(self, tr('Горячие клавиши'), tr(i18n.HELP_RU))
+        if hasattr(self, 'imm'):
+            self.imm.shortcuts.open()
+        else:
+            QMessageBox.information(self, tr('Горячие клавиши'), tr(i18n.HELP_RU))
 
     def audio_warning(self):
         QMessageBox.warning(self, 'PhMP3',
@@ -1734,7 +1846,7 @@ class Main(QMainWindow):
             a = os.path.normpath(a)
             if os.path.isdir(a):
                 dirs.append(a)
-            elif os.path.isfile(a) and os.path.splitext(a)[1].lower() in AUDIO:
+            elif os.path.isfile(a) and os.path.splitext(a)[1].lower() in MEDIA:
                 files.append(a)
         if dirs:
             self.load_root(dirs[0])
@@ -1842,7 +1954,8 @@ if __name__ == '__main__':
     code = app.exec()
     if w._restart:
         try:
-            subprocess.Popen([sys.executable, sys.argv[0]])
+            cmd = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, sys.argv[0]]
+            subprocess.Popen(cmd)
         except Exception:
             pass
     sys.exit(code)

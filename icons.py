@@ -344,6 +344,30 @@ def _edit(p, c, w):
     p.drawPath(poly([(15.5, 5), (19, 8.5), (8.5, 19), (4.5, 19.5), (5, 15.5)]))
     _line(p, 13, 7.5, 16.5, 11)
 
+def _cassette(p, c, w):
+    _stroke(p, c, w)
+    p.drawRoundedRect(QRectF(2.5, 5.5, 19, 13), 1.8, 1.8)
+    _line(p, 2.5, 8.8, 21.5, 8.8)
+    p.drawEllipse(QPointF(8.3, 13.6), 2.1, 2.1)
+    p.drawEllipse(QPointF(15.7, 13.6), 2.1, 2.1)
+    _line(p, 10.4, 13.6, 13.6, 13.6)
+
+
+def _tv_expand(p, c, w):
+    _stroke(p, c, w)
+    p.drawPath(poly([(14, 4.5), (19.5, 4.5), (19.5, 10)], False))
+    _line(p, 19.2, 4.8, 13.5, 10.5)
+    p.drawPath(poly([(10, 19.5), (4.5, 19.5), (4.5, 14)], False))
+    _line(p, 4.8, 19.2, 10.5, 13.5)
+
+
+def _tv_shrink(p, c, w):
+    _stroke(p, c, w)
+    p.drawPath(poly([(13.5, 5), (13.5, 10.5), (19, 10.5)], False))
+    _line(p, 19.5, 4.5, 13.8, 10.2)
+    p.drawPath(poly([(10.5, 19), (10.5, 13.5), (5, 13.5)], False))
+    _line(p, 4.5, 19.5, 10.2, 13.8)
+
 ICONS = {
     'play': _play, 'pause': _pause, 'prev': _prev, 'next': _next, 'shuffle': _shuffle,
     'repeat': _repeat, 'repeat1': _repeat1, 'heart': _heart, 'heart_fill': _heart_fill,
@@ -353,6 +377,7 @@ ICONS = {
     'close': _close, 'grid': _grid, 'list': _list, 'sparkle': _sparkle, 'back': _back,
     'focus': _focus, 'note': _note, 'disc': _disc, 'plus': _plus, 'font': _font,
     'refresh': _refresh, 'check': _check, 'edit': _edit,
+    'cassette': _cassette, 'tv_expand': _tv_expand, 'tv_shrink': _tv_shrink,
 }
 
 

@@ -6,10 +6,10 @@ import time
 import random
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QLineF, QEasingCurve, Signal, QEvent
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QLineF, QEasingCurve, Signal, QEvent, QMimeData
 from PySide6.QtGui import (QPainter, QPixmap, QImage, QColor, QFont, QFontMetrics, QPainterPath, QPainterPathStroker, QLinearGradient,
                            QRadialGradient, QConicalGradient, QPen, QCursor, QTextCursor, QTextBlockFormat,
-                           QShortcut, QKeySequence)
+                           QShortcut, QKeySequence, QDrag, QMovie)
 from PySide6.QtWidgets import (QWidget, QAbstractButton, QScrollArea, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QTextEdit, QStackedWidget, QVBoxLayout, QHBoxLayout, QSlider,
                                QCheckBox, QComboBox, QPushButton, QMenu, QFrame, QGraphicsDropShadowEffect,
@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (QWidget, QAbstractButton, QScrollArea, QLabel, QL
 from icons import paint_icon, make_icon, poly
 import i18n
 from i18n import tr
+from fs_ui import FsMixin, MIME, MIME_ALBUM, mime_paths
+from video_vhs import VhsStage, is_video, video_thumb_image
 
 FONT = 'Segoe UI'
 DEFAULT_ACCENT = '#8469b8'
@@ -1313,23 +1315,23 @@ class ActionButton(QAbstractButton):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         seed = sum(ord(c) * (i + 5) for i, c in enumerate(self.text())) & 0xffff
         if self.filled:
-            p.save()
-            p.setOpacity(0.84 + 0.16 * self.hov)
-            paint_textured_fill(p, r, self.v.accent, seed=seed, strength=1.15, fade_right=False)
-            p.restore()
-            p.setPen(QPen(with_alpha(self.v.accent_light(), int(78 + 86 * self.hov)), 1.0))
-            p.setBrush(Qt.NoBrush)
+            p.setPen(Qt.NoPen)
+            p.setBrush(with_alpha(self.v.accent, int(78 + 42 * self.hov)))
             p.drawRoundedRect(r, 2.5, 2.5)
+            p.save()
+            p.setOpacity(0.55 + 0.25 * self.hov)
+            paint_textured_fill(p, r, self.v.accent, seed=seed, strength=0.95, fade_right=False)
+            p.restore()
             fg = QColor(246, 242, 255)
         else:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, int(11 + 11 * self.hov)))
+            p.drawRoundedRect(r, 2.5, 2.5)
             if self.hov > 0.01:
                 p.save()
-                p.setOpacity(self.hov * 0.48)
-                paint_textured_fill(p, r, QColor(184, 174, 210), seed=seed + 13, strength=0.72, fade_right=False)
+                p.setOpacity(self.hov * 0.50)
+                paint_textured_fill(p, r, QColor(184, 174, 210), seed=seed + 13, strength=0.74, fade_right=False)
                 p.restore()
-            p.setPen(QPen(QColor(215, 208, 230, int(44 + 74 * self.hov)), 1.0))
-            p.setBrush(QColor(255, 255, 255, int(8 + 8 * self.hov)))
-            p.drawRoundedRect(r, 2.5, 2.5)
             fg = QColor(225, 220, 236)
         isz = max(12.0, 16.0 * z)
         ico = QRectF(r.left() + 12.0 * z, r.center().y() - isz / 2, isz, isz)
@@ -1466,6 +1468,19 @@ class Sidebar(QWidget):
         self.b_eq = IconButton(v, 'eq', tr('Эквалайзер'), 32, self, True)
         self.b_vol = IconButton(v, 'volume', tr('Выключить / включить звук'), 28, self)
         self.vol = Bar(v, self)
+        self._note = ''
+        self._note_a = 0.0
+
+    def _set_na(self, x):
+        self._note_a = x
+        self.update()
+
+    def set_notice(self, text):
+        if text:
+            self._note = text
+            animate(self, 'note', self._note_a, 1.0, 180, on_value=self._set_na)
+        elif self._note_a > 0.005:
+            animate(self, 'note', self._note_a, 0.0, 320, on_value=self._set_na)
 
     def set_active(self, mode):
         self.n_player.setChecked(mode == 'player')
@@ -1501,6 +1516,19 @@ class Sidebar(QWidget):
         # тонкий правый разделитель как на скрине
         p.setPen(QPen(QColor(220, 214, 236, 26), 1))
         p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+        # уведомления (Folder refreshed и т.д.) прямо над кнопками поиск / F5 / текст
+        if self._note and self._note_a > 0.01:
+            top = max(316, self.height() - 156)
+            bot = self.height() - 100
+            if bot > top + 10:
+                p.save()
+                p.setOpacity(self._note_a)
+                p.setFont(QFont(FONT, 9))
+                r = QRectF(14, top, self.width() - 28, bot - top)
+                draw_glow_text(p, r, Qt.AlignLeft | Qt.AlignBottom | Qt.TextWordWrap,
+                               self._note, QColor(208, 200, 226), self.v.accent_light(),
+                               spread=0.85, glow_alpha=24)
+                p.restore()
         # слабая линия над нижними утилитами
         p.setPen(QPen(QColor(220, 214, 236, 16), 1))
         p.drawLine(14, self.height() - 92, self.width() - 14, self.height() - 92)
@@ -1954,9 +1982,9 @@ class SidePanel(Panel):
             QListWidget::item {{ padding: 8px 8px; border-radius: 2px; color: rgba(226,220,238,0.88); }}
             QListWidget::item:hover {{ background: rgba(255,255,255,0.06); }}
             QListWidget::item:selected {{ background: rgba(124,96,178,0.34); }}
-            QPushButton {{ background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14);
-                          border-radius: 3px; padding: 7px; color: #e6e1f0; }}
-            QPushButton:hover {{ background: rgba(132,105,184,0.22); border-color: {a}; }}
+            QPushButton {{ background: rgba(255,255,255,0.06); border: none;
+                          border-radius: 3px; padding: 7px 11px; color: #e6e1f0; }}
+            QPushButton:hover {{ background: rgba(132,105,184,0.28); }}
             QCheckBox {{ color: #e6e1f0; background: transparent; }}
             QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 2px; background: #14111b; border: 1px solid #383148; }}
             QCheckBox::indicator:checked {{ background: {a}; border-color: {a}; }}
@@ -2038,12 +2066,14 @@ class PlayerPage(QWidget):
         return math.degrees(math.atan2(pos.y() - cy, pos.x() - cx))
 
     def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.v.vhs.hit_press(e.position()):
+            return
         if e.button() == Qt.LeftButton and self._edge_hit(e.position()):
             self.toggle_fader()
             return
         if e.button() == Qt.LeftButton and self._fader_grab(e.position()):
             return
-        if (e.button() == Qt.LeftButton and self.v.vinyl
+        if (e.button() == Qt.LeftButton and self.v.vinyl and not self.v.vhs.blocks_vinyl()
                 and self.v.main.eng.data is not None and self._cover_rect.contains(e.position())):
             self._scratch = True
             self._scratch_ang = self._angle_at(e.position())
@@ -2056,6 +2086,8 @@ class PlayerPage(QWidget):
             return
         if not self._scratch:
             self._edge_probe(e.position())
+            if not self._edge_on and not self.v.vhs.hit_move(e.position()):
+                self.unsetCursor()
         if self._scratch:
             cx, cy, _, _, _ = self.params()
             if math.hypot(e.position().x() - cx, e.position().y() - cy) < 18.0:
@@ -2087,6 +2119,7 @@ class PlayerPage(QWidget):
 
     def leaveEvent(self, e):
         self._edge_probe(QPointF(-9999.0, -9999.0))
+        self.v.vhs.leave()
         super().leaveEvent(e)
 
     # ---------- фейдер скорости (питч, как на виниловом проигрывателе)
@@ -2529,37 +2562,48 @@ class PlayerPage(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         spec = v.spec
-        if er.intersects(self.ring_rect()):
-            gr = size * 0.92
-            p.setOpacity(min(1.0, (44 + 88 * spec.bass) / 255.0))
-            p.drawPixmap(QRectF(cx - gr, cy - gr, 2 * gr, 2 * gr), self._glow_pm(), QRectF(0, 0, 160, 160))
-            p.setOpacity(1.0)
-            r0 = size * 0.56
-            lv = spec.v[self._band]
-            ln = size * (0.015 + 0.17 * lv)
-            X0 = (cx + self._cos * r0).tolist()
-            Y0 = (cy + self._sin * r0).tolist()
-            X1 = (cx + self._cos * (r0 + ln)).tolist()
-            Y1 = (cy + self._sin * (r0 + ln)).tolist()
-            bucket = np.minimum(5, (lv * 6).astype(int))
-            pen = QPen()
-            pen.setCapStyle(Qt.FlatCap)
-            pen.setWidthF(max(1.8, size * 0.016))
-            al = lerp_color(v.accent_light(), QColor(225, 220, 238), 0.35)
-            for b in range(6):
-                idxs = np.nonzero(bucket == b)[0].tolist()
-                if idxs:
-                    pen.setColor(with_alpha(al, 45 + 155 * (b + 0.5) / 6))
-                    p.setPen(pen)
-                    p.drawLines([QLineF(X0[i], Y0[i], X1[i], Y1[i]) for i in idxs])
-            bs = self._build_size()
-            k = (1 + 0.028 * min(1.0, spec.bass * 1.5)) * (size / bs)
-            t = v.trans
-            if t < 1.0 and v.prev_cover is not None:
-                self.draw_cover(p, v.prev_cover, cx - t * size * 0.22, cy, bs, 1 - t, k)
-            self.draw_cover(p, v.cover, cx + (1 - t) * size * 0.22, cy, bs,
-                            t if v.prev_cover is not None else 1.0, k)
-            self._cover_rect = QRectF(cx - size / 2, cy - size / 2, size, size)
+        vhs = v.vhs
+        spec_a = vhs.spectrum_alpha()
+        vdx, va = vhs.vinyl_transform()
+        if er.intersects(self.ring_rect()) or vhs.is_active():
+            if spec_a > 0.01:
+                gr = size * 0.92
+                p.setOpacity(min(1.0, (44 + 88 * spec.bass) / 255.0) * spec_a)
+                p.drawPixmap(QRectF(cx - gr, cy - gr, 2 * gr, 2 * gr), self._glow_pm(), QRectF(0, 0, 160, 160))
+                p.setOpacity(spec_a)
+                r0 = size * 0.56
+                lv = spec.v[self._band]
+                ln = size * (0.015 + 0.17 * lv)
+                X0 = (cx + self._cos * r0).tolist()
+                Y0 = (cy + self._sin * r0).tolist()
+                X1 = (cx + self._cos * (r0 + ln)).tolist()
+                Y1 = (cy + self._sin * (r0 + ln)).tolist()
+                bucket = np.minimum(5, (lv * 6).astype(int))
+                pen = QPen()
+                pen.setCapStyle(Qt.FlatCap)
+                pen.setWidthF(max(1.8, size * 0.016))
+                al = lerp_color(v.accent_light(), QColor(225, 220, 238), 0.35)
+                for b in range(6):
+                    idxs = np.nonzero(bucket == b)[0].tolist()
+                    if idxs:
+                        pen.setColor(with_alpha(al, 45 + 155 * (b + 0.5) / 6))
+                        p.setPen(pen)
+                        p.drawLines([QLineF(X0[i], Y0[i], X1[i], Y1[i]) for i in idxs])
+                p.setOpacity(1.0)
+            if va > 0.01:
+                bs = self._build_size()
+                k = (1 + 0.028 * min(1.0, spec.bass * 1.5) * spec_a) * (size / bs)
+                ox = cx + vdx * size
+                t = v.trans
+                if t < 1.0 and v.prev_cover is not None:
+                    self.draw_cover(p, v.prev_cover, ox - t * size * 0.22, cy, bs, (1 - t) * va, k)
+                self.draw_cover(p, v.cover, ox + (1 - t) * size * 0.22, cy, bs,
+                                (t if v.prev_cover is not None else 1.0) * va, k)
+                self._cover_rect = QRectF(ox - size / 2, cy - size / 2, size, size)
+            else:
+                self._cover_rect = QRectF()
+            if vhs.is_active():
+                vhs.paint_stage(p)
         maxw = min(760.0, aw * 0.82)
         if er.intersects(QRect(int(cx - maxw / 2), int(ty) - 12, int(maxw), 88)):
             t = v.trans
@@ -2575,6 +2619,7 @@ class PlayerPage(QWidget):
             self._text(p, v.sub, f2, QRectF(cx - maxw / 2, ty + 38 + dy, maxw, 26), COL_SUB, a)
         if er.intersects(self._fader_region()):
             self._paint_fader(p)
+        vhs.paint_toggle_btn(p)
         p.end()
         if self._warm_key != self._warm_want(self._build_size()) and not self._warm_timer.isActive():
             self._warm_timer.start(250)
@@ -2583,24 +2628,81 @@ class PlayerPage(QWidget):
 
 # ---------------------------------------------------------------- полка библиотеки (Плейлист + Треки)
 class SectionHeader(QWidget):
-    """Заголовок секции («Плейлист», «Треки») со свечением и тонкой линией вправо, как на скрине."""
+    """Заголовок секции («Плейлист», «Треки») со свечением, тонкой линией вправо и кнопкой Play."""
 
-    def __init__(self, v, text, parent=None):
+    def __init__(self, v, text, parent=None, on_play=None):
         super().__init__(parent)
         self.v = v
         self.text = text
+        self.on_play = on_play
+        self.hov = 0.0
+        self._hov_on = False
+        if on_play is not None:
+            self.setMouseTracking(True)
+
+    def _play_hit(self):
+        z = self.v.shelf_scale
+        return QRectF(0, 0, max(16.0, 20.0 * z), float(self.height()))
+
+    def _h(self, x):
+        self.hov = x
+        self.update()
+
+    def _set_hov(self, on):
+        if on == self._hov_on:
+            return
+        self._hov_on = on
+        animate(self, 'h', self.hov, 1.0 if on else 0.0, 130 if on else 180, on_value=self._h)
+        if on:
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.unsetCursor()
+
+    def mouseMoveEvent(self, e):
+        if self.on_play is not None:
+            self._set_hov(self._play_hit().contains(e.position()))
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        if self.on_play is not None:
+            self._set_hov(False)
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if self.on_play is not None and e.button() == Qt.LeftButton and self._play_hit().contains(e.position()):
+            self.on_play()
+            return
+        super().mousePressEvent(e)
 
     def paintEvent(self, e):
         z = self.v.shelf_scale
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        tx = 0.0
+        if self.on_play is not None:
+            isz = max(13.0, 17.0 * z)
+            sc = 1.0 + 0.14 * self.hov
+            cx = max(4.5, 5.0 * z)
+            cy = self.height() / 2.0 + 0.5
+            ir = QRectF(cx - isz * 0.5, cy - isz * 0.5, isz, isz)
+            col = lerp_color(QColor(198, 192, 214, 175), self.v.accent_light(), self.hov)
+            p.save()
+            p.translate(cx, cy)
+            p.scale(sc, sc)
+            p.translate(-cx, -cy)
+            if self.hov > 0.05:
+                draw_glow_icon(p, 'play', ir, col, self.v.accent_light(), spread=0.8)
+            else:
+                paint_icon(p, 'play', ir, col)
+            p.restore()
+            tx = max(16.0, 18.0 * z)
         f = QFont(FONT, max(11, int(round(16 * z))))
         f.setBold(True)
         p.setFont(f)
         tw = QFontMetrics(f).horizontalAdvance(self.text)
-        draw_glow_text(p, QRectF(0, 0, tw + 16, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
+        draw_glow_text(p, QRectF(tx, 0, tw + 16, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
                        self.text, COL_TEXT, self.v.accent_light(), spread=1.1)
-        x0 = tw + int(round(16 * z))
+        x0 = tx + tw + int(round(16 * z))
         if x0 < self.width() - 8:
             cy = self.height() / 2.0 + 1
             lg = QLinearGradient(x0, 0, self.width(), 0)
@@ -2614,12 +2716,20 @@ class SectionHeader(QWidget):
 class Card(Appear):
     opened = Signal()
     played = Signal()
+    dropped = Signal(list, bool)      # (пути треков, копировать?) — треки перетащили на альбом
+    reordered = Signal(str, str)      # (откуда, куда) — перетаскивание альбомов местами
 
-    def __init__(self, v, title, sub, pix, parent=None):
+    def __init__(self, v, title, sub, pix, parent=None, vid_badge=0):
         super().__init__(parent)
         self.v, self.title, self.sub, self.pix, self.hov = v, title, sub, pix, 0.0
+        self.vid_badge = int(vid_badge)
         self._cv = self._tx = None
         self._cvk = self._txk = None
+        self.dpath = None
+        self._drop = False
+        self._drop_alb = False
+        self._press = None
+        self._gif = self._movie = None
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -2654,11 +2764,104 @@ class Card(Appear):
             return
         self.raise_()
         animate(self, 'h', self.hov, 1.0, 160, on_value=self._h)
+        self._gif_start()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         animate(self, 'h', self.hov, 0.0, 220, on_value=self._h)
+        self._gif_stop()
         super().leaveEvent(e)
+
+    # --- анимированная обложка (GIF двигается, пока на альбом наведена мышка)
+    def set_gif(self, path):
+        self._gif = path
+
+    def _gif_start(self):
+        if not self._gif:
+            return
+        if self._movie is None:
+            self._movie = QMovie(self._gif)
+            self._movie.setParent(self)
+            self._movie.setCacheMode(QMovie.CacheAll)
+            self._movie.frameChanged.connect(lambda _=0: self.update())
+        if self._movie.state() != QMovie.Running:
+            self._movie.start()
+
+    def _gif_stop(self):
+        if self._movie is not None:
+            self._movie.stop()
+
+    def _paint_gif(self, p, s, pad):
+        mv = self._movie
+        if mv is None or self.hov < 0.02 or mv.state() != QMovie.Running:
+            return
+        fr = mv.currentPixmap()
+        if fr.isNull():
+            return
+        side = min(fr.width(), fr.height())
+        src = QRectF((fr.width() - side) / 2.0, (fr.height() - side) / 2.0, side, side)
+        p.save()
+        p.translate(pad, pad)
+        p.setClipPath(_torn_photo_path(QRectF(0, 0, s, s), seed=self._seed(), roughness=1.0))
+        p.drawPixmap(QRectF(0, 0, s, s), fr, src)
+        _paint_cover_grain(p, QRectF(0, 0, s, s), 0.9)
+        p.restore()
+
+    # --- перетаскивание треков на альбом и альбомов между собой
+    def _can_drop_album(self, md):
+        if not (md.hasFormat(MIME_ALBUM) and self.dpath and self.dpath != FAV_DIR):
+            return None
+        try:
+            src = bytes(md.data(MIME_ALBUM)).decode('utf-8')
+        except Exception:
+            return None
+        if not src or os.path.normcase(src) == os.path.normcase(self.dpath):
+            return None
+        if os.path.normcase(os.path.dirname(src)) != os.path.normcase(os.path.dirname(self.dpath)):
+            return None
+        return src
+
+    def dragEnterEvent(self, e):
+        md = e.mimeData()
+        if md.hasFormat(MIME):
+            self._drop = True
+            self.update()
+            e.acceptProposedAction()
+        elif self._can_drop_album(md):
+            self._drop_alb = True
+            self.update()
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+
+    def dragMoveEvent(self, e):
+        md = e.mimeData()
+        if md.hasFormat(MIME):
+            e.acceptProposedAction()
+        elif self._can_drop_album(md):
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+
+    def dragLeaveEvent(self, e):
+        if self._drop or self._drop_alb:
+            self._drop = False
+            self._drop_alb = False
+            self.update()
+
+    def dropEvent(self, e):
+        self._drop = False
+        self._drop_alb = False
+        self.update()
+        md = e.mimeData()
+        if md.hasFormat(MIME) and self.dpath:
+            e.acceptProposedAction()
+            cp = e.dropAction() == Qt.CopyAction or bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+            self.dropped.emit(mime_paths(md), cp)
+        else:
+            src = self._can_drop_album(md)
+            if src:
+                e.setDropAction(Qt.MoveAction)
+                e.accept()
+                self.reordered.emit(src, self.dpath)
 
     def _play_rect(self):
         pad = self.pad()
@@ -2669,11 +2872,36 @@ class Card(Appear):
         return QRectF(pad + s - ps - off, pad + s - ps - off, ps, ps)
 
     def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            if self.dpath:
+                self.v.album_menu(self.dpath, e.globalPosition().toPoint())
+            return
         if e.button() != Qt.LeftButton:
             return
         if self.hov > 0.4 and self._play_rect().contains(e.position()):
             self.played.emit()
-        else:
+            return
+        self._press = e.position()
+
+    def mouseMoveEvent(self, e):
+        if (self._press is None or not (e.buttons() & Qt.LeftButton)
+                or not self.dpath or self.dpath == FAV_DIR):
+            return
+        if (e.position() - self._press).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._press = None
+        md = QMimeData()
+        md.setData(MIME_ALBUM, self.dpath.encode('utf-8'))
+        d = QDrag(self)
+        d.setMimeData(md)
+        pm = self.grab().scaledToWidth(min(self.width(), 160), Qt.SmoothTransformation)
+        d.setPixmap(pm)
+        d.setHotSpot(pm.rect().center())
+        d.exec(Qt.MoveAction)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._press is not None:
+            self._press = None
             self.opened.emit()
 
     def _canvas(self, w, h):
@@ -2719,7 +2947,8 @@ class Card(Appear):
         h1 = max(16, int(round(22 * z)))
         h2 = max(14, int(round(18 * z)))
         th = h1 + h2 + 4
-        key = (self.title, self.sub, s, fs1, fs2, th, FONT, self.devicePixelRatioF())
+        vb = self.vid_badge
+        key = (self.title, self.sub, vb, s, fs1, fs2, th, FONT, self.devicePixelRatioF())
         if self._txk != key:
             pm = self._canvas(s, th)
             q = QPainter(pm)
@@ -2732,9 +2961,21 @@ class Card(Appear):
                            t_el, COL_TEXT, QColor(186, 170, 222), spread=0.95, glow_alpha=26)
             f2 = QFont(FONT, fs2)
             q.setFont(f2)
-            s_el = QFontMetrics(f2).elidedText(self.sub, Qt.ElideRight, int(s))
-            draw_glow_text(q, QRectF(0, 1 + h1, s, h2), Qt.AlignLeft | Qt.AlignVCenter,
+            fm2 = QFontMetrics(f2)
+            isz = max(11.0, 13.5 * z)
+            igap = max(2.0, 3.0 * z)
+            ico_res = (6.0 * z + vb * isz + max(0, vb - 1) * igap) if vb > 0 else 0.0
+            sw = max(16.0, s - ico_res)
+            s_el = fm2.elidedText(self.sub, Qt.ElideRight, int(sw))
+            draw_glow_text(q, QRectF(0, 1 + h1, sw, h2), Qt.AlignLeft | Qt.AlignVCenter,
                            s_el, COL_SUB, QColor(168, 155, 205), spread=0.85, glow_alpha=18)
+            if vb > 0:
+                ix = min(sw, float(fm2.horizontalAdvance(s_el))) + 6.0 * z
+                iy = 1.0 + h1 + (h2 - isz) * 0.5
+                ic = QColor(188, 180, 212, 205)
+                for _ in range(vb):
+                    paint_icon(q, 'cassette', QRectF(ix, iy, isz, isz), ic, 1.8)
+                    ix += isz + igap
             q.end()
             self._tx, self._txk = pm, key
         return self._tx
@@ -2756,11 +2997,19 @@ class Card(Appear):
             p.scale(sc, sc)
             p.translate(-c)
         p.drawPixmap(QPointF(0, 0), self._cover_pm(s, pad))
+        self._paint_gif(p, s, pad)
+        if self._drop or self._drop_alb:
+            p.setPen(Qt.NoPen)
+            p.setBrush(with_alpha(self.v.accent_light(), 48))
+            p.drawRoundedRect(QRectF(pad, pad, s, s), 3, 3)
+            if self._drop_alb:
+                p.setBrush(self.v.accent_light())
+                p.drawRoundedRect(QRectF(pad - 4, pad + 6, 3.0, s - 12), 1.5, 1.5)
         if self.hov > 0.01:
             pr = self._play_rect()
             pr.translate(0, (1 - self.hov) * 8)
             p.setOpacity(self.app * self.hov)
-            p.setPen(QPen(with_alpha(self.v.accent_light(), 190), 1.0))
+            p.setPen(Qt.NoPen)
             p.setBrush(QColor(12, 10, 18, 225))
             p.drawRoundedRect(pr, 3, 3)
             ip = pr.width() * 0.25
@@ -2770,11 +3019,117 @@ class Card(Appear):
         p.drawPixmap(QPointF(pad, pad + s + max(5, int(round(6 * z)))), self._text_pm(s))
 
 
+class AddCard(Appear):
+    """Плитка «+» правее всех альбомов: тёмный рваный силуэт в стиле обложек."""
+    clicked = Signal()
+
+    def __init__(self, v, parent=None):
+        super().__init__(parent)
+        self.v, self.hov = v, 0.0
+        self._bg = self._bgk = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def pad(self):
+        return max(8, int(round(11 * self.v.shelf_scale)))
+
+    def cover_size(self):
+        return max(20, self.width() - 2 * self.pad())
+
+    def invalidate_text(self):
+        self.update()
+
+    def _h(self, x):
+        self.hov = x
+        self.update()
+
+    def enterEvent(self, e):
+        if not self.v.shelf._scrolling:
+            animate(self, 'h', self.hov, 1.0, 160, on_value=self._h)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        animate(self, 'h', self.hov, 0.0, 220, on_value=self._h)
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+    def _bg_pm(self, s, pad):
+        z = self.v.shelf_scale
+        dpr = self.devicePixelRatioF()
+        key = (s, pad, round(z, 2), dpr)
+        if self._bgk != key:
+            w, h = s + 2 * pad, s + 2 * pad + 4
+            pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.Antialiasing)
+            q.setRenderHint(QPainter.SmoothPixmapTransform)
+            q.translate(pad, pad)
+            seed = 907
+            torn = _torn_photo_path(QRectF(0, 0, s, s), seed=seed, roughness=1.0)
+            q.setPen(Qt.NoPen)
+            for i in range(1, 6):
+                g_off = i * 1.15 * z
+                q.save()
+                q.translate(0, 1.8 * z + g_off * 0.45)
+                q.setBrush(QColor(0, 0, 0, int(25 * (1 - i / 6))))
+                q.drawPath(torn)
+                q.restore()
+            _paint_vintage_photo(q, QRectF(0, 0, s, s), None, seed=seed, strength=0.68, roughness=1.0)
+            q.end()
+            self._bg, self._bgk = pm, key
+        return self._bg
+
+    def paintEvent(self, e):
+        v = self.v
+        z = v.shelf_scale
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.setOpacity(self.app)
+        p.translate(0, (1 - self.app) * 16)
+        pad, s = self.pad(), self.cover_size()
+        r = QRectF(pad, pad, s, s)
+        p.save()
+        if self.hov > 0.002:
+            c = r.center()
+            sc = 1.0 + 0.034 * self.hov
+            p.translate(c)
+            p.scale(sc, sc)
+            p.translate(-c)
+        p.drawPixmap(QPointF(0, 0), self._bg_pm(s, pad))
+        if self.hov > 0.01:
+            g = QRadialGradient(r.center(), s * 0.54)
+            g.setColorAt(0.0, with_alpha(v.accent_light(), int(46 * self.hov)))
+            g.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.save()
+            p.setClipPath(_torn_photo_path(r, seed=907, roughness=1.0))
+            p.fillRect(r, g)
+            p.restore()
+        isz = s * 0.25
+        ir = QRectF(r.center().x() - isz / 2.0, r.center().y() - isz / 2.0, isz, isz)
+        col = lerp_color(QColor(178, 170, 200, 150), QColor(246, 242, 255, 255), self.hov)
+        draw_glow_icon(p, 'plus', ir, col, v.accent_light(), spread=1.0 + 0.4 * self.hov)
+        p.restore()
+        f = QFont(FONT, max(8, int(round(11 * z))))
+        f.setBold(True)
+        p.setFont(f)
+        h1 = max(16, int(round(22 * z)))
+        draw_glow_text(p, QRectF(pad, pad + s + max(5, int(round(6 * z))) + 1, s, h1),
+                       Qt.AlignLeft | Qt.AlignVCenter, tr('Новый альбом'), COL_TEXT, QColor(186, 170, 222),
+                       spread=0.95, glow_alpha=26)
+
+
 class TrackRow(Appear):
     def __init__(self, v, path, idx, parent=None, ctx_playlist=None):
         super().__init__(parent)
         self.v, self.path, self.idx, self.hov = v, path, idx, 0.0
         self.ctx_playlist = ctx_playlist
+        self._press, self._press_mods, self._drag = None, Qt.NoModifier, False
         self._pm = None
         self._pmk = None
         self.setFixedHeight(max(32, int(round(40 * v.shelf_scale))))
@@ -2809,35 +3164,49 @@ class TrackRow(Appear):
         return QRectF(self.width() - int(round(134 * z)), (bh - sz) / 2.0, sz, sz)
 
     def mousePressEvent(self, e):
-        v = self.v
         if e.button() == Qt.RightButton:
-            menu = QMenu(self)
-            a1 = menu.addAction(tr('Играть'))
-            a2 = menu.addAction(tr('Играть следующим'))
-            a3 = menu.addAction(tr('Добавить в очередь'))
-            a4 = menu.addAction(tr('В избранное / убрать'))
-            r = menu.exec(e.globalPosition().toPoint())
-            if r == a1:
-                v.play_track(self.path, ctx_playlist=self.ctx_playlist)
-            elif r == a2:
-                v.queue_add([self.path], front=True)
-            elif r == a3:
-                v.queue_add([self.path])
-            elif r == a4:
-                v.main.toggle_fav(self.path)
+            self.v.track_menu(self, e.globalPosition().toPoint())
         elif e.button() == Qt.LeftButton:
-            if self._heart_rect().contains(e.position()):
-                v.main.toggle_fav(self.path)
-            elif self._plus_rect().contains(e.position()):
-                v.queue_add([self.path])
-            else:
-                v.play_track(self.path, ctx_playlist=self.ctx_playlist)
+            self._press, self._press_mods, self._drag = e.position(), e.modifiers(), False
+
+    def mouseMoveEvent(self, e):
+        if self._press is None or not (e.buttons() & Qt.LeftButton):
+            return
+        if (e.position() - self._press).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._press = None
+        self._drag = True
+        md = QMimeData()
+        md.setData(MIME, '\n'.join(self.v.sel_paths(self.path)).encode('utf-8'))
+        d = QDrag(self)
+        d.setMimeData(md)
+        d.setPixmap(self.grab().scaledToWidth(min(self.width(), 320), Qt.SmoothTransformation))
+        d.exec(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
+        self._drag = False
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton or self._press is None:
+            return
+        v, mods = self.v, self._press_mods
+        self._press = None
+        if mods & Qt.ControlModifier:
+            v.sel_toggle(self.path)
+        elif mods & Qt.ShiftModifier:
+            v.sel_range(self.path)
+        elif self._heart_rect().contains(e.position()):
+            v.main.toggle_fav(self.path)
+        elif self._plus_rect().contains(e.position()):
+            v.queue_add([self.path])
+        else:
+            v.sel_clear()
+            v.play_track(self.path, ctx_playlist=self.ctx_playlist)
 
     def _row_pm(self, w, h, now, heard, dur):
         v, m = self.v, self.v.main
         z = v.shelf_scale
         dpr = self.devicePixelRatioF()
-        key = (w, h, round(z, 2), now, heard, dur, v.accent.rgb() if now else 0, FONT, dpr)
+        vid = is_video(self.path)
+        key = (w, h, round(z, 2), now, heard, dur, vid, v.accent.rgb() if (now or vid) else 0, FONT, dpr)
         if self._pmk != key:
             pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
             pm.setDevicePixelRatio(dpr)
@@ -2858,8 +3227,10 @@ class TrackRow(Appear):
             q.setFont(f)
             tx = 48 * z
             right_reserve = 148 * z
-            tw = max(20, w - tx - right_reserve)
-            t_el = QFontMetrics(f).elidedText(m.name_of(self.path), Qt.ElideRight, int(tw))
+            ico_w = (38 * z) if vid else 0
+            tw = max(20, w - tx - right_reserve - ico_w)
+            fm = QFontMetrics(f)
+            t_el = fm.elidedText(m.name_of(self.path), Qt.ElideRight, int(tw))
             if now:
                 draw_glow_text(q, QRectF(tx, 1, tw, bh), Qt.AlignLeft | Qt.AlignVCenter,
                                t_el, QColor(246, 242, 255), v.accent_light(), spread=1.1, glow_alpha=36)
@@ -2867,6 +3238,20 @@ class TrackRow(Appear):
                 tc = QColor(225, 220, 236, 130 if heard else 224)
                 draw_glow_text(q, QRectF(tx, 1, tw, bh), Qt.AlignLeft | Qt.AlignVCenter,
                                t_el, tc, QColor(178, 165, 212), spread=0.9, glow_alpha=14 if heard else 22)
+            if vid:
+                ix = tx + min(tw, fm.horizontalAdvance(t_el)) + 8 * z
+                bw_i = max(22.0, 26.0 * z)
+                bh_i = max(16.0, 20.0 * z)
+                br = QRectF(ix, 1 + (bh - bh_i) / 2.0, bw_i, bh_i)
+                al_k = 0.55 if heard else 1.0
+                q.setPen(QPen(with_alpha(v.accent_light(), int((175 if now else 125) * al_k)), 1.0))
+                q.setBrush(with_alpha(v.accent, int((90 if now else 52) * al_k)))
+                q.drawRoundedRect(br, 3.0, 3.0)
+                isz = max(14.0, 17.0 * z)
+                ir = QRectF(br.center().x() - isz / 2.0, br.center().y() - isz / 2.0, isz, isz)
+                ic = with_alpha(QColor(248, 244, 255) if now else lerp_color(v.accent_light(), QColor(244, 238, 255), 0.5),
+                                int(255 * al_k))
+                draw_glow_icon(q, 'cassette', ir, ic, v.accent_light(), spread=0.7, width=2.0)
 
             if dur and dur > 0:
                 fd = QFont(FONT, max(8, int(round(10 * z))))
@@ -2890,6 +3275,9 @@ class TrackRow(Appear):
             p.translate(0, (1 - self.app) * 10)
         now = m.cur == self.path
         row_r = QRectF(0, 1, w, bh)
+        if self.path in v.sel:
+            p.fillRect(row_r, with_alpha(v.accent_light(), 58))
+            p.fillRect(QRectF(0, 1, 3, bh), v.accent_light())
         if now:
             paint_textured_fill(p, row_r, v.accent, seed=(self.idx % 6) + 1,
                                 strength=1.08, fade_right=True)
@@ -2926,14 +3314,55 @@ class TrackRow(Appear):
 
 class ShelfHeader(Appear):
     """Заголовок вложенной папки или «Избранного» с крошками, обложкой и кнопками."""
+    dropped = Signal(list, bool)      # треки бросили на «Назад» — перенести / скопировать в папку выше
 
-    def __init__(self, v, title, sub, pix, parent=None):
+    def __init__(self, v, title, sub, pix, parent=None, vid_badge=0):
         super().__init__(parent)
-        self.v, self.title, self.sub, self.pix = v, title, sub, pix
+        self.v, self.title, self.sub, self.pix, self.hov = v, title, sub, pix, 0.0
+        self.vid_badge = int(vid_badge)
+        self.dpath = None
+        self._movie = None
         self.b_back = ActionButton(v, tr('Назад'), 'back', self, False)
         self.b_play = ActionButton(v, tr('Играть'), 'play', self, True)
         self.b_shuf = ActionButton(v, tr('Вперемешку'), 'shuffle', self, False)
         self.b_back.clicked.connect(v.back)
+        self.b_back.setAcceptDrops(True)
+        self.b_back.installEventFilter(self)
+
+    def eventFilter(self, o, e):
+        if o is self.b_back and e.type() in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop):
+            md = e.mimeData()
+            if md.hasFormat(MIME):
+                e.acceptProposedAction()
+                if e.type() == QEvent.Drop:
+                    cp = e.dropAction() == Qt.CopyAction or bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+                    self.dropped.emit(mime_paths(md), cp)
+                return True
+        return super().eventFilter(o, e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton and self.dpath and self.dpath != FAV_DIR:
+            self.v.album_menu(self.dpath, e.globalPosition().toPoint())
+        else:
+            super().mousePressEvent(e)
+
+    def set_gif(self, path):
+        mv = QMovie(path)
+        mv.setParent(self)
+        mv.setCacheMode(QMovie.CacheAll)
+        mv.frameChanged.connect(lambda _=0: self.update())
+        self._movie = mv
+        mv.start()
+
+    def showEvent(self, e):
+        if self._movie is not None:
+            self._movie.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        if self._movie is not None:
+            self._movie.stop()
+        super().hideEvent(e)
 
     def size_px(self):
         base = 82 if self.v.compact else 108
@@ -2967,6 +3396,16 @@ class ShelfHeader(Appear):
             r = QRectF(0, 0, s, s)
             seed = (sum(ord(ch) * (i + 7) for i, ch in enumerate(self.title)) + 19) & 0xffff
             _paint_vintage_photo(p, r, th, seed=seed, strength=1.0, roughness=0.85, draw_edge=True)
+            mv = self._movie
+            if mv is not None and mv.state() == QMovie.Running:
+                fr = mv.currentPixmap()
+                if not fr.isNull():
+                    side = min(fr.width(), fr.height())
+                    p.save()
+                    p.setClipPath(_torn_photo_path(r, seed, 0.85))
+                    p.drawPixmap(r, fr, QRectF((fr.width() - side) / 2.0, (fr.height() - side) / 2.0, side, side))
+                    _paint_cover_grain(p, r, 0.9)
+                    p.restore()
             x = s + int(round(20 * z))
         f1 = QFont(FONT, max(12, int(round((17 if v.compact else 22) * z))))
         f1.setBold(True)
@@ -3021,12 +3460,27 @@ class ShelfContent(QWidget):
             self.header.b_play.clicked.connect(lambda: v.play_dir(path, False))
             self.header.b_shuf.clicked.connect(lambda: v.play_dir(path, True))
             self.header.appear(0)
-        self.sec1 = self._add(SectionHeader(v, tr('Плейлист'), self)) if dirs else None
+            self.header.dpath = path
+            self.header.dropped.connect(lambda ps, cp: v.fs_drop(ps, os.path.dirname(path), cp))
+            gf = v.gif_of(path) if path != FAV_DIR else None
+            if gf:
+                self.header.set_gif(gf)
+        show_add = path != FAV_DIR and (is_root or bool(dirs))
+        has_alb = any(d[0] != FAV_DIR for d in dirs)
+        self.sec1 = self._add(SectionHeader(v, tr('Плейлист'), self,
+                                            on_play=v.play_shelf_albums if has_alb else None)) if (dirs or show_add) else None
         for i, (dpath, name, cnt, item) in enumerate(dirs):
             pix = fav_placeholder(360) if dpath == FAV_DIR else name_placeholder(name, 180)
-            card = self._add(Card(v, name, plural_tracks(cnt), pix, self))
+            vcnt = v.vid_counts.get(dpath, 0) if dpath != FAV_DIR else 0
+            vb = 2 if (cnt > 0 and vcnt == cnt) else (1 if vcnt > 0 else 0)
+            card = self._add(Card(v, name, plural_tracks(cnt), pix, self, vid_badge=vb))
             card.opened.connect(lambda dp=dpath: v.open_folder(dp))
             card.played.connect(lambda dp=dpath: v.play_dir(dp, False))
+            card.dpath = dpath
+            if dpath != FAV_DIR:
+                card.setAcceptDrops(True)
+                card.dropped.connect(lambda ps, cp, dp=dpath: v.fs_drop(ps, dp, cp))
+                card.reordered.connect(v.reorder_albums)
             if i < 18:
                 card.appear(min(40 + i * 24, 360))
             else:
@@ -3034,7 +3488,16 @@ class ShelfContent(QWidget):
             self.cards.append(card)
             if dpath != FAV_DIR:
                 v.cover_queue.append((card, dpath, item))
-        self.sec2 = self._add(SectionHeader(v, tracks_title, self)) if tracks else None
+        if show_add:
+            ac = self._add(AddCard(v, self))
+            ac.clicked.connect(lambda: v.new_album(path))
+            if len(dirs) < 18:
+                ac.appear(min(40 + len(dirs) * 24, 360))
+            else:
+                ac.app = 1.0
+            self.cards.append(ac)
+        self.sec2 = self._add(SectionHeader(v, tracks_title, self,
+                                            on_play=v.play_shelf_tracks)) if tracks else None
         for i, tp in enumerate(tracks):
             row = self._add(TrackRow(v, tp, i + 1, self, ctx_playlist=tracks_ctx))
             if i < 24:
@@ -3243,6 +3706,11 @@ class SettingsPage(QScrollArea):
         self.chk_vinyl.toggled.connect(v.set_vinyl)
         lay.addWidget(self.chk_vinyl)
 
+        self.chk_auto_vhs = CheckBox(tr('Включать видео сразу кассетой'))
+        self.chk_auto_vhs.setChecked(v.auto_vhs)
+        self.chk_auto_vhs.toggled.connect(v.set_auto_vhs)
+        lay.addWidget(self.chk_auto_vhs)
+
         row_z = QHBoxLayout()
         row_z.setSpacing(8)
         lab_z = QLabel(tr('Масштаб папок (Ctrl+ / Ctrl− / Ctrl+0):'))
@@ -3319,14 +3787,18 @@ class SettingsPage(QScrollArea):
             self.chk_vinyl.blockSignals(True)
             self.chk_vinyl.setChecked(self.v.vinyl)
             self.chk_vinyl.blockSignals(False)
+        if self.chk_auto_vhs.isChecked() != self.v.auto_vhs:
+            self.chk_auto_vhs.blockSignals(True)
+            self.chk_auto_vhs.setChecked(self.v.auto_vhs)
+            self.chk_auto_vhs.blockSignals(False)
 
     def restyle(self):
         a = self.v.accent_light().name()
         self.setStyleSheet(f"""
             QScrollArea {{ background: transparent; border: none; }}
-            QPushButton {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(215,208,232,0.18);
+            QPushButton {{ background: rgba(255,255,255,0.06); border: none;
                           border-radius: 3px; padding: 7px 12px; color: #e6e1f0; }}
-            QPushButton:hover {{ background: rgba(132,105,184,0.22); border-color: {a}; }}
+            QPushButton:hover {{ background: rgba(132,105,184,0.28); }}
             QComboBox {{ background: #14111b; border: 1px solid #302a3d; border-radius: 3px; padding: 4px 10px; color: #e6e1f0; }}
             QComboBox QAbstractItemView {{ background: #100e15; color: #e6e1f0; selection-background-color: {a}; }}
             QCheckBox {{ color: #e6e1f0; background: transparent; spacing: 8px; }}
@@ -3485,8 +3957,266 @@ class SearchOverlay(QWidget):
             self.v.play_track(path)
 
 
+# ---------------------------------------------------------------- визуальная карта комбинаций клавиш
+class ShortcutsBoard(QWidget):
+    """Отрисовывает комбинации в виде понятных групп с клавишами-плашками (в 2 колонки на широком окне)."""
+
+    def __init__(self, v, parent=None):
+        super().__init__(parent)
+        self.v = v
+
+    def _groups(self):
+        return [
+            (tr('Воспроизведение'), [
+                (tr('Играть / пауза'), [tr('Пробел')]),
+                (tr('Предыдущий / следующий'), ['Ctrl', '+', '←', '/', '→']),
+                (tr('Перемотка ±5 с'), ['Shift', '+', '←', '/', '→']),
+                (tr('Громкость'), ['Ctrl', '+', '↑', '/', '↓']),
+                (tr('Перемешать'), ['Ctrl', '+', 'S']),
+                (tr('Повтор (выкл / трек / альбом)'), ['Ctrl', '+', 'R']),
+                (tr('В избранное'), ['Ctrl', '+', 'L']),
+            ]),
+            (tr('Окно и режимы'), [
+                (tr('Поиск'), ['Ctrl', '+', 'F']),
+                (tr('Режим фокуса'), ['F11']),
+                (tr('Мини-режим'), ['Ctrl', '+', 'M']),
+                (tr('Закрыть панель / назад'), ['Esc']),
+                (tr('Назад по папкам'), ['Backspace']),
+            ]),
+            (tr('Библиотека и файлы'), [
+                (tr('Выбрать папку'), ['Ctrl', '+', 'O']),
+                (tr('Обновить библиотеку'), ['F5']),
+                (tr('Масштаб папок'), ['Ctrl', '+', '+', '/', '−', '/', '0']),
+                (tr('Выделить все треки'), ['Ctrl', '+', 'A']),
+                (tr('Переименовать трек'), ['F2']),
+                (tr('Удалить в Корзину'), ['Del']),
+                (tr('Отменить действие с файлами'), ['Ctrl', '+', 'Z']),
+            ]),
+            (tr('Мышь и плеер'), [
+                (tr('Назад по папкам'), [tr('Кнопка «Назад»')]),
+                (tr('Показать файл в папке'), [tr('2× клик по названию')]),
+                (tr('Громкость (плеер / верх)'), [tr('Колесо мыши')]),
+                (tr('Перенести (+ Ctrl — копия)'), [tr('Трек → альбом')]),
+                (tr('Поменять альбомы местами'), [tr('Альбом → альбом')]),
+                (tr('Скретч (в режиме винила)'), [tr('Тянуть пластинку')]),
+                (tr('Сбросить скорость в 0%'), [tr('2× клик по фейдеру')]),
+            ]),
+        ]
+
+    def _layout_plan(self, w):
+        groups = self._groups()
+        two = w >= 640
+        pad = 6.0
+        gap = 28.0
+        col_w = (w - 2 * pad - gap) / 2.0 if two else max(120.0, w - 2 * pad)
+        row_h = 33.0
+        head_h = 30.0
+        sec_gap = 18.0
+        boxes = []
+        if two:
+            # левая колонка: Воспроизведение + Окно; правая: Библиотека + Мышь
+            cols = ([groups[0], groups[1]], [groups[2], groups[3]])
+            ys = [pad, pad]
+            for ci, col in enumerate(cols):
+                x = pad + ci * (col_w + gap)
+                y = ys[ci]
+                for title, items in col:
+                    h = head_h + len(items) * row_h
+                    boxes.append((QRectF(x, y, col_w, h), title, items))
+                    y += h + sec_gap
+                ys[ci] = y
+            tot_h = max(ys) + 34.0
+        else:
+            y = pad
+            for title, items in groups:
+                h = head_h + len(items) * row_h
+                boxes.append((QRectF(pad, y, col_w, h), title, items))
+                y += h + sec_gap
+            tot_h = y + 34.0
+        return boxes, int(tot_h), head_h, row_h
+
+    def resizeEvent(self, e):
+        _, h, _, _ = self._layout_plan(self.width())
+        if self.minimumHeight() != h:
+            self.setMinimumHeight(h)
+        super().resizeEvent(e)
+
+    def _keys_width(self, keys, fm):
+        tot = 0.0
+        prev_sep = True
+        for i, tok in enumerate(keys):
+            if i > 0:
+                tot += 4.0
+            is_sep = (tok in ('+', '/')) and not prev_sep
+            prev_sep = is_sep
+            if is_sep:
+                tot += fm.horizontalAdvance(tok) + 4.0
+            else:
+                tot += max(24.0, fm.horizontalAdvance(tok) + 14.0)
+        return tot
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w = self.width()
+        boxes, tot_h, head_h, row_h = self._layout_plan(w)
+        acc = self.v.accent_light()
+
+        f_sec = QFont(FONT, 12)
+        f_sec.setBold(True)
+        f_act = QFont(FONT, 10)
+        f_key = QFont(FONT, 9)
+        f_key.setBold(True)
+        fm_sec = QFontMetrics(f_sec)
+        fm_act = QFontMetrics(f_act)
+        fm_key = QFontMetrics(f_key)
+
+        for rect, title, items in boxes:
+            # заголовок секции + тонкая затухающая линия
+            p.setFont(f_sec)
+            tw = fm_sec.horizontalAdvance(title)
+            draw_glow_text(p, QRectF(rect.left(), rect.top(), tw + 12, head_h),
+                           Qt.AlignLeft | Qt.AlignVCenter, title, COL_TEXT, acc, spread=1.0, glow_alpha=30)
+            lx0 = rect.left() + tw + 12
+            if lx0 < rect.right() - 8:
+                cy = rect.top() + head_h * 0.5 + 1.0
+                lg = QLinearGradient(lx0, 0, rect.right(), 0)
+                lg.setColorAt(0.0, with_alpha(acc, 90))
+                lg.setColorAt(1.0, QColor(0, 0, 0, 0))
+                p.setPen(QPen(lg, 1.0))
+                p.drawLine(QPointF(lx0, cy), QPointF(rect.right(), cy))
+
+            y = rect.top() + head_h
+            for idx, (label, keys) in enumerate(items):
+                rr = QRectF(rect.left(), y, rect.width(), row_h)
+                if idx % 2 == 0:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 8))
+                    p.drawRoundedRect(rr.adjusted(0, 2, 0, -2), 3, 3)
+
+                kw = self._keys_width(keys, fm_key)
+                kx = rr.right() - kw - 6.0
+                aw = max(40.0, kx - rr.left() - 14.0)
+
+                # действие слева
+                p.setFont(f_act)
+                el = fm_act.elidedText(label, Qt.ElideRight, int(aw))
+                draw_glow_text(p, QRectF(rr.left() + 8.0, rr.top(), aw, rr.height()),
+                               Qt.AlignLeft | Qt.AlignVCenter, el, QColor(218, 212, 232), acc,
+                               spread=0.8, glow_alpha=14)
+
+                # клавиши-плашки справа (без белых рамок)
+                p.setFont(f_key)
+                cx = kx
+                kh = 22.0
+                ky = rr.center().y() - kh * 0.5
+                prev_sep = True
+                for i, tok in enumerate(keys):
+                    if i > 0:
+                        cx += 4.0
+                    is_sep = (tok in ('+', '/')) and not prev_sep
+                    prev_sep = is_sep
+                    if is_sep:
+                        sw = fm_key.horizontalAdvance(tok) + 4.0
+                        p.setPen(COL_DIM)
+                        p.drawText(QRectF(cx, ky, sw, kh), Qt.AlignCenter, tok)
+                        cx += sw
+                    else:
+                        bw = max(24.0, fm_key.horizontalAdvance(tok) + 14.0)
+                        kr = QRectF(cx, ky, bw, kh)
+                        p.setPen(Qt.NoPen)
+                        p.setBrush(QColor(0, 0, 0, 110))
+                        p.drawRoundedRect(kr.translated(0, 1.5), 3.0, 3.0)
+                        p.setBrush(with_alpha(self.v.accent, 62))
+                        p.drawRoundedRect(kr, 3.0, 3.0)
+                        p.setBrush(QColor(24, 20, 34, 215))
+                        p.drawRoundedRect(kr.adjusted(0, 0, 0, -1.5), 3.0, 3.0)
+                        p.setPen(QColor(238, 234, 248))
+                        p.drawText(kr.adjusted(0, -0.5, 0, -0.5), Qt.AlignCenter, tok)
+                        cx += bw
+                y += row_h
+
+        # примечание про глобальные медиаклавиши внизу
+        p.setFont(f_act)
+        p.setPen(COL_SUB)
+        p.drawText(QRectF(6, tot_h - 30, w - 12, 24), Qt.AlignCenter,
+                   tr('Медиаклавиши клавиатуры работают и когда окно не в фокусе.'))
+        p.end()
+
+
+class ShortcutsOverlay(QWidget):
+    def __init__(self, v):
+        super().__init__(v)
+        self.v, self.t = v, 0.0
+        self.hide()
+        self.panel = Panel(self)
+        self.panel.radius = 4
+        lay = QVBoxLayout(self.panel)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        lbl = QLabel(tr('Горячие клавиши'))
+        lbl.setStyleSheet('font-size:17px;font-weight:600;color:#e6e1f0;background:transparent')
+        apply_soft_text(lbl, QColor(180, 162, 224, 110), 7.5)
+        b_close = IconButton(v, 'close', tr('Закрыть (Esc)'), 30, self.panel, pad=0.28)
+        b_close.clicked.connect(self.close_)
+        head.addWidget(lbl)
+        head.addStretch()
+        head.addWidget(b_close)
+        lay.addLayout(head)
+
+        self.scroll = QScrollArea(self.panel)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBar(ScrollBar(v, self.scroll))
+        self.board = ShortcutsBoard(v)
+        self.scroll.setWidget(self.board)
+        self.board.setAutoFillBackground(False)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        lay.addWidget(self.scroll, 1)
+
+    def place(self):
+        W, H = self.v.width(), self.v.height()
+        pw = min(840, W - 36)
+        ph = min(700, H - 48)
+        self.setGeometry(0, 0, W, H)
+        self.panel.setGeometry(int((W - pw) / 2), int((H - ph) / 2 - (1 - self.t) * 18), pw, ph)
+
+    def open(self):
+        self.place()
+        self.show()
+        self.raise_()
+        if hasattr(self.v, 'noise'):
+            self.v.noise.raise_()
+        self.board.update()
+        animate(self, 't', self.t, 1.0, 220, on_value=self._t)
+
+    def close_(self):
+        def done():
+            if self.t < 0.01:
+                self.hide()
+        animate(self, 't', self.t, 0.0, 180, on_value=self._t, on_done=done)
+        self.v.setFocus()
+
+    def _t(self, x):
+        self.t = x
+        self.place()
+        self.update()
+
+    def mousePressEvent(self, e):
+        if not self.panel.geometry().contains(e.position().toPoint()):
+            self.close_()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(4, 3, 7, int(190 * self.t)))
+
+
 # ---------------------------------------------------------------- главный иммерсивный вид
-class ImmersiveView(QWidget):
+class ImmersiveView(FsMixin, QWidget):
     _side_snap = None
     _side_to = 0.0
     _acc_poll = 0.0
@@ -3513,6 +4243,7 @@ class ImmersiveView(QWidget):
         self.view_mode = 'library'  # 'library' | 'favs' | 'player' | 'settings'
         self.spec = Spectrum()
         self.vinyl = bool(main.st.get('vinyl', False))
+        self.auto_vhs = bool(main.st.get('auto_vhs', False))
         main.eng.vinyl_brake = self.vinyl
         self.grunge = bool(main.st.get('grunge', True))
         self.vin = 1.0 if self.vinyl else 0.0
@@ -3521,7 +4252,8 @@ class ImmersiveView(QWidget):
         self.chrome = 1.0
         self.compact = False
         self.side_t, self.side_idx = 0.0, -1
-        self.dirs, self.rel, self.counts = {}, {}, {}
+        self.dirs, self.rel, self.counts, self.vid_counts = {}, {}, {}, {}
+        self.sel, self._sel_anchor = set(), None
         self.cur_dir = ''
         self.cover_cache, self.cover_queue = {}, []
         self.dur_cache, self.dur_queue = {}, []
@@ -3543,9 +4275,11 @@ class ImmersiveView(QWidget):
         self.topbar = TopBar(self)
         self.shelf = ShelfPage(self)
         self.player = PlayerPage(self)
+        self.vhs = VhsStage(self)
         self.settings = SettingsPage(self)
         self.side = SidePanel(self)
         self.search = SearchOverlay(self)
+        self.shortcuts = ShortcutsOverlay(self)
         self.noise = GrungeOverlay(self)
 
         # связи сайдбара
@@ -3587,6 +4321,7 @@ class ImmersiveView(QWidget):
         tb.b_fav.clicked.connect(lambda: main.toggle_fav())
         tb.b_focus.clicked.connect(self.toggle_focus)
         tb.b_mini.clicked.connect(main.toggle_mini)
+        tb.seek.changed.connect(self._seek_drag)
         tb.seek.released.connect(self._seek)
 
         self.ct = QTimer(self)
@@ -3601,6 +4336,7 @@ class ImmersiveView(QWidget):
         self.settings.hide()
         self.side.hide()
         self.search.hide()
+        self.shortcuts.hide()
         self.noise.raise_()
         self._sync_nav()
         self._layout()
@@ -3670,11 +4406,13 @@ class ImmersiveView(QWidget):
         self._layout()
         if self.search.isVisible():
             self.search.place()
+        if self.shortcuts.isVisible():
+            self.shortcuts.place()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Backspace:
             self.back()
-        else:
+        elif not self.fs_key(e):
             super().keyPressEvent(e)
 
     def event(self, e):
@@ -3781,22 +4519,27 @@ class ImmersiveView(QWidget):
     # ---------- библиотека
     def _index(self):
         m = self.main
-        self.dirs, self.rel, self.counts = {m.root: m.tree.invisibleRootItem()}, {}, {}
+        self.dirs, self.rel, self.counts, self.vid_counts = {m.root: m.tree.invisibleRootItem()}, {}, {}, {}
         P, K = self.lib.PATH, self.lib.KIND
 
         def walk(it, path):
-            n = 0
+            n = vn = 0
             for i in range(it.childCount()):
                 ch = it.child(i)
                 cp = ch.data(0, P)
                 if ch.data(0, K) == 'dir':
                     self.dirs[cp] = ch
-                    n += walk(ch, cp)
+                    cn, cvn = walk(ch, cp)
+                    n += cn
+                    vn += cvn
                 else:
                     self.rel[cp] = os.path.relpath(cp, m.root).lower()
                     n += 1
+                    if is_video(cp):
+                        vn += 1
             self.counts[path] = n
-            return n
+            self.vid_counts[path] = vn
+            return n, vn
         walk(m.tree.invisibleRootItem(), m.root)
 
     def zoom_shelf(self, delta):
@@ -3810,6 +4553,13 @@ class ImmersiveView(QWidget):
     def set_grunge(self, on):
         self.grunge = bool(on)
         self.noise.update()
+        self.settings.sync()
+
+    def show_notice(self, text):
+        self.sidebar.set_notice(text)
+
+    def set_auto_vhs(self, on):
+        self.auto_vhs = bool(on)
         self.settings.sync()
 
     def on_font_changed(self):
@@ -3851,7 +4601,7 @@ class ImmersiveView(QWidget):
         self.cover_cache.clear()
         self.dur_cache.clear()
         self._sc.clear()
-        if not self.main.root or not self.main.items:
+        if not self.main.root or (not self.main.items and not self.main.tree.topLevelItemCount()):
             self.dirs, self.rel, self.counts, self.cur_dir = {}, {}, {}, ''
             self.cover_queue = []
             self.dur_queue = []
@@ -3861,8 +4611,10 @@ class ImmersiveView(QWidget):
             return
         self._index()
         if self.main.root == prev_root and (prev_dir == FAV_DIR or prev_dir in self.dirs):
+            sv = self.shelf.verticalScrollBar().value()
             self.cur_dir = prev_dir
             self._fill_shelf()
+            QTimer.singleShot(0, lambda: self.shelf.verticalScrollBar().setValue(sv))
         else:
             self.cur_dir = self.main.root
             self._fill_shelf()
@@ -3911,12 +4663,21 @@ class ImmersiveView(QWidget):
                             pix = pm
                             break
         if pix is None:
-            t = self._first_track(item)
-            if t:
+            vid_fb = None
+            for t in self.tracks_of(item)[:25]:
                 _, emb = self.lib.read_meta(t)
                 if emb:
                     pm = QPixmap()
                     pm.loadFromData(emb)
+                    if not pm.isNull():
+                        pix = pm
+                        break
+                if vid_fb is None and is_video(t):
+                    vid_fb = t
+            if pix is None and vid_fb is not None:
+                img = video_thumb_image(vid_fb, 360)
+                if img is not None:
+                    pm = QPixmap.fromImage(img)
                     if not pm.isNull():
                         pix = pm
         th = square_thumb(pix, 360) if pix is not None else None
@@ -3934,6 +4695,9 @@ class ImmersiveView(QWidget):
         if th is not None:
             try:
                 card.set_pix(th)
+                gf = self.gif_of(path)
+                if gf:
+                    card.set_gif(gf)
             except RuntimeError:
                 pass
 
@@ -3977,6 +4741,7 @@ class ImmersiveView(QWidget):
         self.dur_queue = []
         self.ct.stop()
         self.dt_timer.stop()
+        self.sel = set()
         is_root = self.cur_dir == m.root
         tracks_title = tr('Треки')
         tracks_ctx = None
@@ -3997,6 +4762,7 @@ class ImmersiveView(QWidget):
                     dirs.append((cp, ch.text(0), self.counts.get(cp, 0), ch))
                 else:
                     tracks.append(cp)
+            dirs = self._sort_dirs(self.cur_dir, dirs)
             # если в корне нет отдельных файлов, показываем треки текущего плейлиста (или первой папки)
             if is_root and not tracks:
                 if m.playlist:
@@ -4007,7 +4773,8 @@ class ImmersiveView(QWidget):
                         if dp != FAV_DIR and ditem is not None:
                             tracks = self.tracks_of(ditem)[:40]
                             tracks_ctx = list(tracks)
-                            break
+                            if tracks:
+                                break
             name = os.path.basename(self.cur_dir.rstrip('\\/')) or self.cur_dir
             total = self.counts.get(self.cur_dir, 0)
             real_dirs = sum(1 for d in dirs if d[0] != FAV_DIR)
@@ -4017,6 +4784,40 @@ class ImmersiveView(QWidget):
                                     is_root=is_root, tracks_title=tracks_title, tracks_ctx=tracks_ctx)
         self.shelf.verticalScrollBar().setValue(0)
         self._layout()
+
+    def _sort_dirs(self, parent, dirs):
+        key = os.path.normcase(os.path.normpath(parent))
+        order = self.main.album_order.get(key)
+        if not order:
+            return dirs
+        rank = {os.path.normcase(n): i for i, n in enumerate(order)}
+        return sorted(
+            dirs,
+            key=lambda d: (0, rank[os.path.normcase(os.path.basename(d[0]))])
+            if os.path.normcase(os.path.basename(d[0])) in rank else (1, 0),
+        )
+
+    def reorder_albums(self, src, dst):
+        QTimer.singleShot(0, lambda: self._do_reorder_albums(src, dst))
+
+    def _do_reorder_albums(self, src, dst):
+        sc = self.shelf.content
+        head = [c for c in sc.cards if isinstance(c, Card) and c.dpath == FAV_DIR]
+        albums = [c for c in sc.cards if isinstance(c, Card) and c.dpath and c.dpath != FAV_DIR]
+        tail = [c for c in sc.cards if not isinstance(c, Card)]
+        ks, kd = os.path.normcase(src), os.path.normcase(dst)
+        i = next((idx for idx, c in enumerate(albums) if os.path.normcase(c.dpath) == ks), None)
+        j = next((idx for idx, c in enumerate(albums) if os.path.normcase(c.dpath) == kd), None)
+        if i is None or j is None or i == j:
+            return
+        albums.insert(j, albums.pop(i))
+        sc.cards = head + albums + tail
+        parent = os.path.dirname(src)
+        self.main.album_order[os.path.normcase(os.path.normpath(parent))] = [
+            os.path.basename(c.dpath) for c in albums
+        ]
+        sc.relayout()
+        self.main.save_state()
 
     def play_track(self, path, ctx_playlist=None):
         m = self.main
@@ -4031,6 +4832,29 @@ class ImmersiveView(QWidget):
         m.play_path(path)
         for r in self.shelf.content.rows:
             r.update()
+
+    def play_list(self, paths):
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        m = self.main
+        start = random.choice(paths) if m.shuffle else paths[0]
+        m.set_playlist(paths, start)
+        m.play_path(start)
+        for r in self.shelf.content.rows:
+            r.update()
+
+    def play_shelf_albums(self):
+        paths = []
+        for c in self.shelf.content.cards:
+            if isinstance(c, Card) and c.dpath and c.dpath != FAV_DIR:
+                it = self.dirs.get(c.dpath)
+                if it is not None:
+                    paths += self.tracks_of(it)
+        self.play_list(paths)
+
+    def play_shelf_tracks(self):
+        self.play_list([r.path for r in self.shelf.content.rows])
 
     def play_dir(self, path, shuffle):
         m = self.main
@@ -4061,10 +4885,16 @@ class ImmersiveView(QWidget):
         m.b_shuf.setChecked(not m.shuffle)
         m.toggle_shuffle()
 
+    def _seek_drag(self, x):
+        e = self.main.eng
+        if e.duration() > 0:
+            self.vhs.on_seek_drag(x * e.duration())
+
     def _seek(self, x):
         e = self.main.eng
         if e.duration() > 0:
             e.seek(x * e.duration())
+            self.vhs.on_seek_end()
 
     def _mute(self):
         m = self.main
@@ -4076,7 +4906,8 @@ class ImmersiveView(QWidget):
 
     def set_vinyl(self, on):
         self.vinyl = bool(on)
-        self.main.eng.vinyl_brake = self.vinyl
+        if not self.vhs.is_video_mode():
+            self.main.eng.vinyl_brake = self.vinyl
         self.settings.sync()
         animate(self, 'vin', self.vin, 1.0 if self.vinyl else 0.0, 620, QEasingCurve.InOutCubic,
                 on_value=self._set_vin)
@@ -4157,12 +4988,16 @@ class ImmersiveView(QWidget):
 
     def escape(self):
         m = self.main
-        if self.search.isVisible() and self.search.t > 0.05:
+        if self.shortcuts.isVisible() and self.shortcuts.t > 0.05:
+            self.shortcuts.close_()
+        elif self.search.isVisible() and self.search.t > 0.05:
             self.search.close_()
         elif self.side_t > 0.05 and self.side.editing:
             self.side.cancel_edit()
         elif self.side_t > 0.05:
             self.close_side()
+        elif self.sel:
+            self.sel_clear()
         elif self.focus:
             self.toggle_focus()
         elif m.isFullScreen():
@@ -4197,6 +5032,8 @@ class ImmersiveView(QWidget):
             self.prev_cover = None
             self.accent = QColor(self.acc_to)
             self._after_acc()
+        else:
+            self.vhs.on_track_changed(p)
         self.topbar.update()
         for r in self.shelf.content.rows:
             r.update()
@@ -4342,8 +5179,10 @@ class ImmersiveView(QWidget):
         playing = e.playing
         audible = playing or e.scratching or abs(e.rate) > 0.004
         player_vis = self.player.isVisible()
+        vhs_busy = self.vhs.step(dt, player_vis)
         if player_vis:
-            self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
+            if self.vhs.spectrum_alpha() > 0.01:
+                self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
             if e.scratching:
                 self.spin = 140.0 * e.rate
                 self.angle = (self.angle + self.spin * dt) % 360
@@ -4395,8 +5234,10 @@ class ImmersiveView(QWidget):
             tb.t_tot.setText(self.lib.fmt(tot_s))
         scrolling = self.shelf.isVisible() and self.shelf.step_scroll(dt)
         active = player_vis and (audible or float(self.spec.v.max()) > 0.01 or abs(self.spin) > 0.5)
-        if active and not moving:
+        if player_vis and vhs_busy and not moving:
+            self.player.update()
+        elif active and not moving:
             self.player.update(self.player.ring_rect())
         if self.show_fps:
             self.update(QRect(8, 8, 250, 24))
-        return active or moving or scrolling or self.show_fps
+        return active or moving or scrolling or vhs_busy or self.show_fps

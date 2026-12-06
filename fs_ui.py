@@ -1,0 +1,379 @@
+# fs_ui.py — окна и действия для файловых операций библиотеки PhPlayer:
+# новые альбомы, обложки, копирование / перенос / переименование / удаление (в Корзину), выделение треков, Ctrl+Z.
+import os
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QImageReader
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton,
+                               QInputDialog, QMessageBox, QFileDialog, QCheckBox, QMenu)
+
+import fileops
+from i18n import tr
+
+MIME = 'application/x-phmp3-tracks'      # так треки передаются при перетаскивании на альбом
+MIME_ALBUM = 'application/x-phmp3-album' # перетаскивание альбомов для смены порядка
+
+
+def mime_paths(md):
+    try:
+        return [p for p in bytes(md.data(MIME)).decode('utf-8').split('\n') if p]
+    except Exception:
+        return []
+
+
+class FolderPicker(QDialog):
+    """Выбор папки-альбома из всей библиотеки, с кнопкой «Новый альбом…»."""
+
+    def __init__(self, v, title, folders, exclude=None):
+        super().__init__(v)
+        self.root = v.main.root
+        self.folders = [p for p in folders if not (exclude and fileops.same_path(p, exclude))]
+        self.path = None
+        self.created = False
+        self.setWindowTitle(title)
+        self.resize(460, 540)
+        lay = QVBoxLayout(self)
+        self.lst = QListWidget()
+        self.lst.itemDoubleClicked.connect(lambda _i: self.accept_current())
+        lay.addWidget(self.lst, 1)
+        row = QHBoxLayout()
+        b_new = QPushButton(tr('Новый альбом…'))
+        b_new.clicked.connect(self.new_album)
+        b_no = QPushButton(tr('Отмена'))
+        b_no.clicked.connect(self.reject)
+        b_ok = QPushButton(tr('Выбрать'))
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept_current)
+        row.addWidget(b_new)
+        row.addStretch()
+        row.addWidget(b_no)
+        row.addWidget(b_ok)
+        lay.addLayout(row)
+        self.fill()
+
+    def _label(self, p):
+        if fileops.same_path(p, self.root):
+            return os.path.basename(self.root.rstrip('\\/')) or self.root
+        parts = os.path.relpath(p, self.root).split(os.sep)
+        return '      ' * (len(parts) - 1) + parts[-1]
+
+    def fill(self, select=None):
+        self.lst.clear()
+
+        def sk(p):
+            rel = os.path.relpath(p, self.root)
+            return [] if rel == '.' else [s.lower() for s in rel.split(os.sep)]
+        for p in sorted(self.folders, key=sk):
+            it = QListWidgetItem(self._label(p))
+            it.setData(Qt.UserRole, p)
+            self.lst.addItem(it)
+            if select and fileops.same_path(p, select):
+                self.lst.setCurrentItem(it)
+        if self.lst.currentItem() is None and self.lst.count():
+            self.lst.setCurrentRow(0)
+
+    def new_album(self):
+        it = self.lst.currentItem()
+        parent = it.data(Qt.UserRole) if it else self.root
+        name, ok = QInputDialog.getText(self, tr('Новый альбом'), tr('Название альбома:'))
+        if not ok or not name.strip():
+            return
+        path, err = fileops.make_dir(parent, name)
+        if err:
+            QMessageBox.warning(self, tr('Новый альбом'), err)
+            return
+        self.created = True
+        self.folders.append(path)
+        self.fill(select=path)
+
+    def accept_current(self):
+        it = self.lst.currentItem()
+        if it is not None:
+            self.path = it.data(Qt.UserRole)
+            self.accept()
+
+
+class FsMixin:
+    """Подмешивается в ImmersiveView. Использует: self.main, self.shelf, self.dirs, self.cur_dir, self.lib, self.sel."""
+
+    # ---------- выделение треков на полке
+    def _rows(self):
+        return [r.path for r in self.shelf.content.rows]
+
+    def sel_refresh(self):
+        for r in self.shelf.content.rows:
+            r.update()
+
+    def sel_clear(self):
+        if self.sel:
+            self.sel = set()
+            self._sel_anchor = None
+            self.sel_refresh()
+
+    def sel_toggle(self, p):
+        self.sel = set(self.sel) ^ {p}
+        self._sel_anchor = p
+        self.sel_refresh()
+
+    def sel_range(self, p):
+        rows = self._rows()
+        a = self._sel_anchor if self._sel_anchor in rows else (next(iter(self.sel), p))
+        if a not in rows or p not in rows:
+            return
+        i, j = sorted((rows.index(a), rows.index(p)))
+        self.sel = set(rows[i:j + 1])
+        self.sel_refresh()
+
+    def sel_paths(self, p):
+        """Что затрагивает действие над строкой p: всё выделение, если p в нём, иначе только p."""
+        if p in self.sel:
+            return [x for x in self._rows() if x in self.sel]
+        return [p]
+
+    def fs_key(self, e):
+        """Клавиши полки: Delete, F2, Ctrl+A. True — нажатие обработано."""
+        if self.view_mode not in ('library', 'favs'):
+            return False
+        k = e.key()
+        ctrl = bool(e.modifiers() & Qt.ControlModifier)
+        if k == Qt.Key_Delete and self.sel:
+            self.fs_delete([p for p in self._rows() if p in self.sel])
+            return True
+        if k == Qt.Key_F2 and len(self.sel) == 1:
+            self.fs_rename(next(iter(self.sel)))
+            return True
+        if ctrl and (k == Qt.Key_A or e.nativeVirtualKey() == 0x41):
+            self.sel = set(self._rows())
+            self.sel_refresh()
+            return True
+        return False
+
+    def gif_of(self, path):
+        """Если у альбома своя обложка — gif, вернёт путь к ней (чтобы обложка двигалась)."""
+        cf = self.lib.find_cover_file(os.path.join(path, '_'))
+        return cf if cf and cf.lower().endswith('.gif') else None
+
+    # ---------- общее
+    def _warn(self, text):
+        QMessageBox.warning(self, 'PhPlayer', text)
+
+    def _apply_remap(self, fn):
+        self.main.remap_paths(fn)
+        if self.cur_dir:
+            self.cur_dir = fn(self.cur_dir)
+
+    def _fs_finish(self, msg):
+        self.sel = set()
+        self._sel_anchor = None
+        self.main.reload_root()
+        self.main.statusBar().showMessage(msg, 6000)
+
+    def _confirm(self, title, text, yes_text, destructive=True):
+        mb = QMessageBox(self)
+        mb.setIcon(QMessageBox.Warning if destructive else QMessageBox.Question)
+        mb.setWindowTitle(title)
+        mb.setText(text)
+        b_yes = mb.addButton(yes_text, QMessageBox.DestructiveRole if destructive else QMessageBox.AcceptRole)
+        b_no = mb.addButton(tr('Отмена'), QMessageBox.RejectRole)
+        mb.setDefaultButton(b_no)
+        mb.exec()
+        return mb.clickedButton() is b_yes
+
+    def _ask_conflict(self, name):
+        mb = QMessageBox(self)
+        mb.setIcon(QMessageBox.Question)
+        mb.setWindowTitle(tr('Файл уже есть'))
+        mb.setText(tr('В этой папке уже есть файл: ') + name)
+        b_rep = mb.addButton(tr('Заменить'), QMessageBox.AcceptRole)
+        b_both = mb.addButton(tr('Оставить оба'), QMessageBox.ActionRole)
+        mb.addButton(tr('Пропустить'), QMessageBox.RejectRole)
+        cb = QCheckBox(tr('Для всех остальных'))
+        mb.setCheckBox(cb)
+        mb.exec()
+        c = mb.clickedButton()
+        choice = 'replace' if c is b_rep else ('both' if c is b_both else 'skip')
+        return choice, cb.isChecked()
+
+    def pick_folder(self, title, exclude=None):
+        dlg = FolderPicker(self, title, list(self.dirs.keys()), exclude)
+        ok = dlg.exec() == QDialog.Accepted
+        if dlg.created:
+            self.main.reload_root()
+        return dlg.path if ok else None
+
+    # ---------- меню
+    def track_menu(self, row, pos):
+        paths = self.sel_paths(row.path)
+        n = len(paths)
+        menu = QMenu(self)
+        a_play = menu.addAction(tr('Играть'))
+        a_next = menu.addAction(tr('Играть следующим'))
+        a_que = menu.addAction(tr('Добавить в очередь'))
+        a_fav = menu.addAction(tr('В избранное / убрать'))
+        menu.addSeparator()
+        a_copy = menu.addAction(tr('Копировать в альбом…'))
+        a_move = menu.addAction(tr('Переместить в альбом…'))
+        a_ren = menu.addAction(tr('Переименовать…'))
+        a_ren.setEnabled(n == 1)
+        menu.addSeparator()
+        a_del = menu.addAction(tr('Удалить') + (f' ({n})' if n > 1 else ''))
+        r = menu.exec(pos)
+        if r is None:
+            return
+        if r == a_play:
+            self.play_track(row.path, ctx_playlist=row.ctx_playlist)
+        elif r == a_next:
+            self.queue_add(paths, front=True)
+        elif r == a_que:
+            self.queue_add(paths)
+        elif r == a_fav:
+            for p in paths:
+                self.main.toggle_fav(p)
+        elif r == a_copy:
+            self.fs_pick_transfer(paths, move=False)
+        elif r == a_move:
+            self.fs_pick_transfer(paths, move=True)
+        elif r == a_ren:
+            self.fs_rename(paths[0])
+        elif r == a_del:
+            self.fs_delete(paths)
+
+    def album_menu(self, dpath, pos):
+        if dpath not in self.dirs:
+            return
+        is_root = fileops.same_path(dpath, self.main.root)
+        menu = QMenu(self)
+        a_open = menu.addAction(tr('Открыть')) if not fileops.same_path(dpath, self.cur_dir) else None
+        a_play = menu.addAction(tr('Играть'))
+        a_shuf = menu.addAction(tr('Вперемешку'))
+        menu.addSeparator()
+        a_cov = menu.addAction(tr('Выбрать обложку…'))
+        a_ren = a_del = None
+        if not is_root:
+            a_ren = menu.addAction(tr('Переименовать…'))
+            a_del = menu.addAction(tr('Удалить'))
+        r = menu.exec(pos)
+        if r is None:
+            return
+        if a_open is not None and r == a_open:
+            self.open_folder(dpath)
+        elif r == a_play:
+            self.play_dir(dpath, False)
+        elif r == a_shuf:
+            self.play_dir(dpath, True)
+        elif r == a_cov:
+            self.set_cover(dpath)
+        elif a_ren is not None and r == a_ren:
+            self.fs_rename(dpath)
+        elif a_del is not None and r == a_del:
+            self.fs_delete([dpath], album=True)
+
+    # ---------- операции
+    def fs_pick_transfer(self, paths, move):
+        title = tr('Переместить в альбом') if move else tr('Копировать в альбом')
+        dst = self.pick_folder(title, exclude=os.path.dirname(paths[0]) if move else None)
+        if dst:
+            self.fs_transfer(paths, dst, move)
+
+    def fs_drop(self, paths, dst, copy):
+        """Вызывается при перетаскивании треков на альбом (с Ctrl — копирование)."""
+        QTimer.singleShot(0, lambda: self.fs_transfer(paths, dst, not copy))
+
+    def fs_transfer(self, paths, dst_dir, move):
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths or not os.path.isdir(dst_dir):
+            return
+        res = fileops.transfer(paths, dst_dir, move, self._ask_conflict)
+        if move and res['pairs']:
+            self._apply_remap(fileops.make_remap(res['pairs']))
+        msg = (tr('Перемещено: ') if move else tr('Скопировано: ')) + str(res['done'])
+        if res['skipped']:
+            msg += ' · ' + tr('Пропущено: ') + str(res['skipped'])
+        if res['error']:
+            msg += ' · ' + res['error']
+        self._fs_finish(msg)
+
+    def fs_delete(self, paths, album=False):
+        paths = [p for p in paths if os.path.lexists(p)]
+        if not paths:
+            return
+        if album:
+            text = tr('Удалить альбом «{}» со всем содержимым? Он попадёт в Корзину, вернуть — Ctrl+Z.'
+                      ).format(os.path.basename(paths[0].rstrip('\\/')))
+        elif len(paths) == 1:
+            text = tr('Удалить трек «{}»? Он попадёт в Корзину, вернуть — Ctrl+Z.').format(self.main.name_of(paths[0]))
+        else:
+            text = tr('Удалить треки ({})? Они попадут в Корзину, вернуть — Ctrl+Z.').format(len(paths))
+        if not self._confirm(tr('Удалить?'), text, tr('Удалить')):
+            return
+        res = fileops.delete(paths)
+        if not res['gone']:
+            self._warn(tr('Не удалось: ') + os.path.basename(paths[0]))
+            return
+        self.main.forget_paths(lambda p: fileops.under(p, paths))
+        if album and self.cur_dir and fileops.under(self.cur_dir, paths):
+            self.cur_dir = os.path.dirname(paths[0])
+        msg = tr('Удалено в Корзину: ') + str(len(paths))
+        if not res['restorable']:
+            msg += ' · ' + tr('вернуть через Ctrl+Z нельзя, ищи в Корзине Windows')
+        self._fs_finish(msg)
+
+    def fs_rename(self, path):
+        isdir = os.path.isdir(path)
+        base = os.path.basename(path.rstrip('\\/'))
+        cur = base if isdir else os.path.splitext(base)[0]
+        name, ok = QInputDialog.getText(self, tr('Переименовать'), tr('Новое имя:'), text=cur)
+        if not ok or name.strip() == cur:
+            return
+        pairs, err = fileops.rename(path, name)
+        if err:
+            self._warn(err)
+            return
+        if pairs:
+            self._apply_remap(fileops.make_remap(pairs))
+            self._fs_finish(tr('Переименовано'))
+
+    def new_album(self, parent):
+        name, ok = QInputDialog.getText(self, tr('Новый альбом'), tr('Название альбома:'))
+        if not ok or not name.strip():
+            return
+        path, err = fileops.make_dir(parent, name)
+        if err:
+            self._warn(err)
+            return
+        self._fs_finish(tr('Альбом создан') + ': ' + name.strip())
+
+    def set_cover(self, dpath):
+        start = dpath if os.path.isdir(dpath) else ''
+        f, _ = QFileDialog.getOpenFileName(self, tr('Обложка альбома'), start,
+                                           tr('Изображения (*.jpg *.jpeg *.png *.gif)'))
+        if not f:
+            return
+        if not QImageReader(f).canRead():
+            self._warn(tr('Не удалось прочитать картинку'))
+            return
+        if fileops.existing_covers(dpath) and not self._confirm(
+                tr('Заменить обложку?'), tr('У альбома уже есть обложка. Заменить её?'), tr('Заменить'),
+                destructive=False):
+            return
+        dst, err = fileops.set_cover(dpath, f)
+        if err:
+            self._warn(err)
+            return
+        msg = tr('Обложка установлена')
+        if dst.lower().endswith('.gif'):
+            msg += ' · ' + tr('GIF двигается при наведении на альбом')
+        self._fs_finish(msg)
+
+    def fs_undo(self):
+        res = fileops.undo()
+        if res is None:
+            self.main.statusBar().showMessage(tr('Нечего отменять'), 3000)
+            return
+        if res['remap']:
+            self._apply_remap(fileops.make_remap(res['remap']))
+        if res['removed']:
+            self.main.forget_paths(lambda p: fileops.under(p, res['removed']))
+        self.sel = set()
+        self.main.reload_root()
+        self.main.statusBar().showMessage(res['text'] + (' · ' + res['warn'] if res['warn'] else ''), 6000)
