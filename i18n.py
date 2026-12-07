@@ -252,6 +252,7 @@ EN = {
     'Популярное': 'Most played',
     'Звук': 'Audio',
     'Аналоговый звук (винил и шум ленты)': 'Analog sound (vinyl & tape hiss)',
+    'Пластинка без сглаживания и ограничения скорости': 'Vinyl without smoothing or speed limit',
     'Аналоговый звук (винил, шум ленты и кассета)': 'Analog sound (vinyl, tape hiss & cassette)',
     'Устройство вывода:': 'Output device:',
     'По умолчанию (система)': 'System default',

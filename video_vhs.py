@@ -422,6 +422,7 @@ class VhsStage:
     ENTER_DUR = 1.48   # сек: торможение пластинки -> уезд -> кассета -> вставка -> вспышка ЭЛТ
     EXIT_DUR = 1.05    # сек: схлопывание ЭЛТ -> выезд кассеты -> возврат пластинки
     SWAP_DUR = 0.96    # сек: выкл -> выезд старой кассеты -> заезд новой -> вкл ЭЛТ
+    RATIO_DUR = 1.25   # сек: смена 16:9 <-> 4:3
 
     def __init__(self, view):
         self.v = view
@@ -447,10 +448,15 @@ class VhsStage:
         self._scrubbing = False
         self._scrub_pos = 0.0
         self._body_cache = {}
+        self._rb_u = 0.0             # выезд кнопки формата из кнопки кассеты
+        self._rb_hov = 0.0
+        self._rb_on = False
+        self._ratio_old = '16:9'
+        self._reshape_resume = False
 
     # ---------- состояние
     def is_video_mode(self):
-        return self.state in ('entering', 'playing', 'swapping')
+        return self.state in ('entering', 'playing', 'swapping', 'reshaping')
 
     def is_active(self):
         return self.state != 'idle'
@@ -502,6 +508,8 @@ class VhsStage:
     # ---------- входы / выходы / смена кассеты
     def toggle(self):
         m = self.v.main
+        if self.state == 'reshaping':
+            return
         if self.state in ('idle', 'exiting'):
             if not m.cur or not is_video(m.cur):
                 return
@@ -547,9 +555,37 @@ class VhsStage:
         self.dec.set_active(False)
         self.v.player.update()
 
+    def _finish_reshape(self):
+        if self.state != 'reshaping':
+            return
+        eng = self.v.main.eng
+        if self._reshape_resume and eng.data is not None:
+            eng.playing = True
+            self.v.main.upd_play()
+        self._reshape_resume = False
+        self.state = 'playing'
+        self.t = 1.0
+
+    def start_ratio_change(self, old_ratio):
+        """Смена формата ТВ с анимацией (кассета стоит, плеер на экране)."""
+        if self.state != 'playing' or not self.v.player.isVisible():
+            return
+        eng = self.v.main.eng
+        self._ratio_old = old_ratio
+        self._reshape_resume = bool(eng.playing)
+        if eng.playing:
+            eng.playing = False
+            self.v.main.upd_play()
+        self._scrubbing = False
+        self._seek_pulse = 0.0
+        self.state = 'reshaping'
+        self.t = 0.0
+        self.v.player.update()
+
     def exit(self, instant=False, from_track_change=False):
         m = self.v.main
         eng = m.eng
+        self._finish_reshape()
         self._cur_path = None
         self._scrubbing = False
         if from_track_change:
@@ -576,6 +612,7 @@ class VhsStage:
         self.v.player.update()
 
     def on_track_changed(self, path):
+        self._finish_reshape()
         vis = self.v.player.isVisible()
         if self.state not in ('entering', 'playing', 'swapping'):
             if self.v.auto_vhs and is_video(path):
@@ -649,6 +686,21 @@ class VhsStage:
         else:
             self._btn_hov = tgt
 
+        # кнопка формата: выезжает из кнопки кассеты в режиме видео и въезжает обратно
+        rb_tgt = 1.0 if self.is_video_mode() else 0.0
+        if abs(self._rb_u - rb_tgt) > 0.002:
+            stp = dt / 0.45
+            self._rb_u = min(rb_tgt, self._rb_u + stp) if rb_tgt > self._rb_u else max(rb_tgt, self._rb_u - stp)
+            hov_moving = True
+        else:
+            self._rb_u = rb_tgt
+        rh_tgt = 1.0 if self._rb_on else 0.0
+        if abs(self._rb_hov - rh_tgt) > 0.004:
+            self._rb_hov += (rh_tgt - self._rb_hov) * (1.0 - math.exp(-dt * 16.0))
+            hov_moving = True
+        else:
+            self._rb_hov = rh_tgt
+
         if self.state == 'idle':
             return hov_moving
 
@@ -682,6 +734,17 @@ class VhsStage:
                     eng.play_from_start()
                     m.upd_play()
                     self._want_autoplay = False
+            if self.t >= 1.0:
+                self.state = 'playing'
+                self.t = 1.0
+        elif self.state == 'reshaping':
+            animating = True
+            self.t = min(1.0, self.t + dt / self.RATIO_DUR)
+            if self.t >= 0.80 and self._reshape_resume:
+                self._reshape_resume = False
+                if eng.data is not None:
+                    eng.playing = True
+                    m.upd_play()
             if self.t >= 1.0:
                 self.state = 'playing'
                 self.t = 1.0
@@ -737,16 +800,25 @@ class VhsStage:
             return True
         return is_video(self.v.main.cur)
 
-    def layout_rects(self):
+    def ratio_btn_rect(self):
+        """Кнопка 16:9 / 4:3: выезжает вправо из кнопки кассеты и встаёт рядом."""
+        r = self.toggle_btn_rect()
+        u = _ease_inout(self._rb_u)
+        return QRectF(r.left() + (r.width() + 10.0) * u, r.top(), r.width(), r.height())
+
+    def _rb_clickable(self):
+        return self._rb_u > 0.97 and self.can_show_toggle()
+
+    def layout_rects(self, ratio=None):
         """Точная 2D-геометрия: ЭЛТ (16:9 или 4:3) сверху на плоском магнитофоне, по центру PlayerPage."""
         pl = self.v.player
         cx, cy, size, ty, aw = pl.params()
-        is_43 = getattr(self.v, 'tv_ratio', '16:9') == '4:3'
+        is_43 = (ratio or getattr(self.v, 'tv_ratio', '16:9')) == '4:3'
         ratio = (4.0 / 3.0) if is_43 else (16.0 / 9.0)
         scr_h = size * (0.94 if is_43 else 0.91)
         scr_w = scr_h * ratio
         # запас по ширине (чтобы не налезть на фейдер) и по высоте (до названия трека)
-        max_w = max(160.0, aw - (44.0 if self.v.compact else 148.0))
+        max_w = max(160.0, aw - (44.0 if self.v.compact else 164.0))
         if scr_w * 1.16 > max_w:
             k = max_w / (scr_w * 1.16)
             scr_w *= k
@@ -782,22 +854,31 @@ class VhsStage:
     def hit_move(self, pos):
         pl = self.v.player
         b_on = self.can_show_toggle() and self.toggle_btn_rect().contains(pos)
+        rb_on = self._rb_clickable() and self.ratio_btn_rect().contains(pos)
         if b_on != self._btn_on:
             self._btn_on = b_on
             pl.update()
-        if b_on:
+        if rb_on != self._rb_on:
+            self._rb_on = rb_on
+            pl.update()
+        if b_on or rb_on:
             pl.setCursor(Qt.PointingHandCursor)
             return True
         return False
 
     def leave(self):
-        if self._btn_on:
+        if self._btn_on or self._rb_on:
             self._btn_on = False
+            self._rb_on = False
             self.v.player.update()
 
     def hit_press(self, pos):
         if self.can_show_toggle() and self.toggle_btn_rect().contains(pos):
             self.toggle()
+            return True
+        if self._rb_clickable() and self.ratio_btn_rect().contains(pos):
+            if self.state == 'playing':  # пока идёт анимация — клики игнорируем
+                self.v.set_tv_ratio('4:3' if self.v.tv_ratio == '16:9' else '16:9')
             return True
         return False
 
@@ -1180,10 +1261,97 @@ class VhsStage:
 
         p.restore()
 
+        # ---------- смена формата 16:9 <-> 4:3: кассета остаётся на месте, телевизоры меняются
+    def _paint_reshape(self, p):
+        t = self.t
+        n_tv, n_scr, n_neck, n_vcr, n_slot = self.layout_rects()
+        o_tv, o_scr, o_neck, o_vcr, o_slot = self.layout_rects(self._ratio_old)
+
+        cx, cy = n_tv.center().x(), (n_tv.top() + n_vcr.bottom()) * 0.5
+        gr = max(n_tv.width(), n_vcr.bottom() - n_tv.top()) * 0.72
+        p.save()
+        p.setOpacity(0.20)
+        p.drawPixmap(QRectF(cx - gr, cy - gr, 2 * gr, 2 * gr),
+                     self.v.player._glow_pm(), QRectF(0, 0, 160, 160))
+        p.restore()
+
+        # ЭЛТ: старый гаснет в начале, новый включается в конце
+        if t < 0.16:
+            u = _seg(t, 0.0, 0.16)
+            if u < 0.65:
+                k = 1.0 - _ease_out(u / 0.65)
+                old_cfg = (1.0, max(0.012, k), (1.0 - k) * 0.55, k)
+            else:
+                k = 1.0 - _ease_out((u - 0.65) / 0.35)
+                old_cfg = (k, 0.012, k * 0.85, 0.0)
+        else:
+            old_cfg = (0.0, 0.0, 0.0, 0.0)
+        if t < 0.78:
+            new_cfg = (0.0, 0.0, 0.0, 0.0)
+        else:
+            u = _seg(t, 0.78, 1.0)
+            if u < 0.35:
+                k = _ease_out(u / 0.35)
+                new_cfg = (k, 0.012, 0.92, 0.0)
+            else:
+                k = _ease_out((u - 0.35) / 0.65)
+                new_cfg = (1.0, 0.012 + 0.988 * k, (1.0 - k) * 0.68, k)
+
+        # телевизоры двигаются между собой: старый уезжает влево, новый приезжает справа
+        s = _ease_inout(_seg(t, 0.28, 0.62))
+        o_dx = -s * o_tv.width() * 0.62
+        n_dx = (1.0 - s) * n_tv.width() * 0.62
+
+        if s < 0.99:
+            p.save()
+            p.translate(o_dx, 0.0)
+            p.setOpacity(1.0 - s)
+            self._paint_video_frame(p, o_scr, *old_cfg)
+            pm, pos = self._body_pm(o_tv, o_scr, o_neck, o_vcr, o_slot, t < 0.14)
+            p.drawPixmap(pos, pm)
+            if t < 0.28:
+                self._paint_slot_label(p, o_slot, self._cur_label, 1.0 - _ease_out(_seg(t, 0.12, 0.28)))
+            p.restore()
+        if s > 0.01:
+            p.save()
+            p.translate(n_dx, 0.0)
+            p.setOpacity(s)
+            self._paint_video_frame(p, n_scr, *new_cfg)
+            pm, pos = self._body_pm(n_tv, n_scr, n_neck, n_vcr, n_slot, t >= 0.78)
+            p.drawPixmap(pos, pm)
+            p.restore()
+
+        # кассета: выезжает из старой щели, висит на месте, входит в новую щель
+        cw = o_slot.width() * 1.18
+        ch = cw * 0.62
+        ex = QRectF(o_slot.center().x() - cw * 0.5, o_slot.center().y() - ch * 0.5 + 14.0, cw, ch)
+        if 0.12 <= t < 0.28:
+            u = _ease_out(_seg(t, 0.12, 0.28))
+            h_cur = _lerp(o_slot.height() * 0.72, ch, u)
+            w_cur = _lerp(o_slot.width() - 8.0, cw, u)
+            y = _lerp(o_slot.center().y() - h_cur * 0.5, ex.top(), u)
+            self._paint_cassette_full(p, QRectF(o_slot.center().x() - w_cur * 0.5, y, w_cur, h_cur),
+                                      self._cur_label, 0.25 + 0.75 * u)
+        elif 0.28 <= t < 0.62:
+            self._paint_cassette_full(p, ex, self._cur_label, 1.0)
+        elif 0.62 <= t < 0.80:
+            u = _ease_inout(_seg(t, 0.62, 0.80))
+            h_cur = _lerp(ch, n_slot.height() * 0.72, u)
+            w_cur = _lerp(cw, n_slot.width() - 8.0, u)
+            y = _lerp(ex.top(), n_slot.center().y() - h_cur * 0.5, u)
+            self._paint_cassette_full(p, QRectF(n_slot.center().x() - w_cur * 0.5, y, w_cur, h_cur),
+                                      self._cur_label, 1.0 - u * 0.85)
+            self._paint_slot_label(p, n_slot, self._cur_label, _seg(u, 0.45, 1.0))
+        elif t >= 0.80:
+            self._paint_slot_label(p, n_slot, self._cur_label, 1.0)
+
     # ---------- главная отрисовка стейджа
     def paint_stage(self, p):
         import ui_immersive as ui
         if self.state == 'idle':
+            return
+        if self.state == 'reshaping':
+            self._paint_reshape(p)
             return
         tv_r, scr_r, neck_r, vcr_r, slot_r = self.layout_rects()
 
@@ -1305,11 +1473,48 @@ class VhsStage:
 
         p.restore()
 
+    def paint_ratio_btn(self, p):
+        """Кнопка 16:9 / 4:3 слева внизу, выезжает из-под кнопки кассеты."""
+        import ui_immersive as ui
+        if self._rb_u < 0.01:
+            return
+        r = self.ratio_btn_rect()
+        tr = self.toggle_btn_rect()
+        pl = self.v.player
+        a = max(0.0, min(1.0, self.v.chrome)) * min(1.0, self._rb_u * 1.6)
+        h = self._rb_hov
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        whole = QPainterPath()
+        whole.addRect(QRectF(0, 0, pl.width(), pl.height()))
+        hole = QPainterPath()
+        hole.addRoundedRect(tr, 4.0, 4.0)
+        p.setClipPath(whole.subtracted(hole))  # кнопка «вылезает» из-под кнопки кассеты
+        if h > 0.01:
+            p.save()
+            p.setOpacity(a * (0.28 + 0.52 * h))
+            ui.paint_textured_fill(p, r, QColor(184, 174, 210), seed=89, strength=0.95, fade_right=False)
+            p.restore()
+        p.setOpacity(a)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(12, 10, 18, int(175 + 45 * h)))
+        p.drawRoundedRect(r, 4.0, 4.0)
+        ico = 'tv_43' if self.v.tv_ratio == '16:9' else 'tv_169'
+        col = ui.lerp_color(QColor(200, 194, 216, 205), QColor(248, 244, 255, 255), h)
+        m = r.width() * 0.22
+        ir = r.adjusted(m, m, -m, -m)
+        if h > 0.25:
+            ui.draw_glow_icon(p, ico, ir, col, self.v.accent_light(), spread=0.9)
+        else:
+            paint_icon(p, ico, ir, col)
+        p.restore()
+
     def paint_toggle_btn(self, p):
         """Кнопка кассета <-> пластинка в левом нижнем углу экрана PlayerPage."""
         import ui_immersive as ui
         if not self.can_show_toggle():
             return
+        self.paint_ratio_btn(p)
         r = self.toggle_btn_rect()
         a = max(0.0, min(1.0, self.v.chrome))
         h = self._btn_hov

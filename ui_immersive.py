@@ -2212,7 +2212,8 @@ class PlayerPage(QWidget):
             ang = self._angle_at(e.position())
             da = (ang - self._scratch_ang + 180.0) % 360.0 - 180.0
             self._scratch_ang = ang
-            da = max(-70.0, min(70.0, da))
+            if not self.v.scratch_raw:
+                da = max(-70.0, min(70.0, da))
             self.v.main.eng.move_scratch(da / 280.0)
 
     def mouseReleaseEvent(self, e):
@@ -2244,7 +2245,7 @@ class PlayerPage(QWidget):
         cx, cy, size, ty, aw = self.params()
         pw = 54.0
         ph = max(180.0, min(size * 1.12, self.height() - 60.0))
-        x = aw - pw - 30.0 + (1.0 - self._ft) * 26.0  # выезжает справа
+        x = aw - pw - 46.0 + (1.0 - self._ft) * 26.0  # выезжает справа
         y = max(16.0, min(self.height() - ph - 16.0, cy - ph / 2.0))
         return QRectF(x, y, pw, ph)
 
@@ -2288,9 +2289,7 @@ class PlayerPage(QWidget):
     # ---------- кнопка у края (показать / спрятать фейдер)
     def _btn_center(self):
         cx, cy, size, ty, aw = self.params()
-        r = self.fader_rect()
-        t = self._ft
-        return QPointF(lerp(aw - 22.0, aw - 110.0, t), lerp(cy, r.center().y(), t))
+        return QPointF(aw - 22.0, cy)
 
     def _edge_zone(self):
         c = self._btn_center()
@@ -4442,22 +4441,6 @@ class SettingsPage(QScrollArea):
         row_dir.addStretch()
         lay.addLayout(row_dir)
 
-        # Шрифт
-        section(tr('Шрифт'))
-        self.lbl_font = QLabel('')
-        self.lbl_font.setStyleSheet('color:#968fa6; background:transparent;')
-        lay.addWidget(self.lbl_font)
-        row_f = QHBoxLayout()
-        row_f.setSpacing(8)
-        bf_def = QPushButton(tr("По умолчанию (Mom's Typewriter)"))
-        bf_def.clicked.connect(v.main.apply_default_font)
-        bf_pick = QPushButton(tr('Выбрать шрифт…'))
-        bf_pick.clicked.connect(v.main.choose_font)
-        row_f.addWidget(bf_def)
-        row_f.addWidget(bf_pick)
-        row_f.addStretch()
-        lay.addLayout(row_f)
-
         # Оформление
         section(tr('Оформление'))
         self.chk_grunge = CheckBox(tr('Визуальный шум, зерно и потёртости'))
@@ -4469,6 +4452,11 @@ class SettingsPage(QScrollArea):
         self.chk_vinyl.setChecked(v.vinyl)
         self.chk_vinyl.toggled.connect(v.set_vinyl)
         lay.addWidget(self.chk_vinyl)
+
+        self.chk_scratch_raw = CheckBox(tr('Пластинка без сглаживания и ограничения скорости'))
+        self.chk_scratch_raw.setChecked(v.scratch_raw)
+        self.chk_scratch_raw.toggled.connect(v.set_scratch_raw)
+        lay.addWidget(self.chk_scratch_raw)
 
         self.chk_auto_vhs = CheckBox(tr('Включать видео сразу кассетой'))
         self.chk_auto_vhs.setChecked(v.auto_vhs)
@@ -4556,7 +4544,7 @@ class SettingsPage(QScrollArea):
         lay.addLayout(row_l)
 
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.1.1 by Phrq')
+        self.lbl_ver = QLabel('v1.1.2 by Phrq')
         self.lbl_ver.setAlignment(Qt.AlignCenter)
         self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
         lay.addWidget(self.lbl_ver)
@@ -4588,8 +4576,11 @@ class SettingsPage(QScrollArea):
     def sync(self):
         m = self.v.main
         self.lbl_dir.setText(f"{tr('Папка: ')}{m.root}" if m.root else tr('Папка не выбрана'))
-        self.lbl_font.setText(f"{tr('Текущий шрифт: ')}{m.font_family}")
         self.lbl_zoom.setText(f'{int(round(self.v.shelf_scale * 100))}%')
+        if self.chk_scratch_raw.isChecked() != self.v.scratch_raw:
+            self.chk_scratch_raw.blockSignals(True)
+            self.chk_scratch_raw.setChecked(self.v.scratch_raw)
+            self.chk_scratch_raw.blockSignals(False)
         if self.chk_analog.isChecked() != m.eng.analog_fx:
             self.chk_analog.blockSignals(True)
             self.chk_analog.setChecked(m.eng.analog_fx)
@@ -5082,6 +5073,8 @@ class ImmersiveView(FsMixin, QWidget):
         self.view_mode = 'library'  # 'library' | 'favs' | 'player' | 'settings'
         self.spec = Spectrum()
         self.vinyl = bool(main.st.get('vinyl', False))
+        self.scratch_raw = bool(main.st.get('scratch_raw', False))
+        main.eng.scratch_raw = self.scratch_raw
         self.auto_vhs = bool(main.st.get('auto_vhs', False))
         self.vhs_restart = bool(main.st.get('vhs_restart', False))
         self.vinyl_restart = bool(main.st.get('vinyl_restart', False))
@@ -5639,14 +5632,24 @@ class ImmersiveView(FsMixin, QWidget):
         self.vinyl_restart = bool(on)
         self.settings.sync()
 
+    def set_scratch_raw(self, on):
+        self.scratch_raw = bool(on)
+        self.main.eng.scratch_raw = self.scratch_raw
+        self.settings.sync()
+
     def set_analog_fx(self, on):
         self.main.eng.analog_fx = bool(on)
         self.settings.sync()
 
     def set_tv_ratio(self, ratio):
+        if self.vhs.state == 'reshaping':  # пока идёт смена формата — игнорируем
+            self.settings.sync()
+            return
         if ratio in ('16:9', '4:3') and ratio != self.tv_ratio:
+            old = self.tv_ratio
             self.tv_ratio = ratio
             self.vhs._body_cache.clear()
+            self.vhs.start_ratio_change(old)
             self.player.update()
             self.settings.sync()
 
@@ -6373,7 +6376,7 @@ class ImmersiveView(FsMixin, QWidget):
             self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
         if stage_vis:
             if e.scratching:
-                self.spin = 140.0 * e.rate
+                self.spin = 140.0 * max(-5.0, min(5.0, e.rate))
                 self.angle = (self.angle + self.spin * dt) % 360
             elif self.vinyl and e.vinyl_brake:
                 self.spin = 140.0 * e.rate * e.spd

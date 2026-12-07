@@ -120,6 +120,7 @@ class Engine:
         self.brake_down = 2.5
         self.brake_up = 12.0
         self.scratching = False
+        self.scratch_raw = False  # без сглаживания и лимита скорости
         self.scratch_pos = 0.0
         self.tap = None
         self.volume = 0.8
@@ -245,13 +246,18 @@ class Engine:
                 total = len(d)
                 if self.scratching:
                     has_audio = True
-                    tau = 0.14 * self.sr
-                    diff = self.scratch_pos - self.pos
-                    target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
-                    next_rate = self.rate + (target_rate - self.rate) * 0.65
-                    if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
-                        next_rate = 0.0
-                    rates = np.linspace(self.rate, next_rate, frames, dtype=np.float64)
+                    if self.scratch_raw:
+                        # без сглаживания: за блок звук ровно доезжает до позиции мыши
+                        next_rate = (self.scratch_pos - self.pos) / max(1, frames)
+                        rates = np.full(frames, next_rate, dtype=np.float64)
+                    else:
+                        tau = 0.14 * self.sr
+                        diff = self.scratch_pos - self.pos
+                        target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
+                        next_rate = self.rate + (target_rate - self.rate) * 0.65
+                        if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
+                            next_rate = 0.0
+                        rates = np.linspace(self.rate, next_rate, frames, dtype=np.float64)
                     positions = np.clip(self.pos + np.cumsum(rates) - rates, 0.0, total - 1.0001)
                     idx = positions.astype(np.int64)
                     frac = (positions - idx)[:, None]
@@ -741,13 +747,7 @@ class Main(QMainWindow):
             QTimer.singleShot(900, self.audio_warning)
 
     def _init_font(self):
-        custom = bool(self.st.get('font_custom', False))
-        ff = self.st.get('font_file', '')
-        fam = self.st.get('font', '')
-        if custom or (ff and os.path.isfile(ff)):
-            self.apply_font(fam, ff, notify=False, custom=True)
-        else:
-            self.apply_default_font(notify=False)
+        self.apply_default_font(notify=False)
 
     def apply_default_font(self, notify=True):
         df = default_font_path()
@@ -776,7 +776,7 @@ class Main(QMainWindow):
                  font=self.font_family, font_file=self.font_file, font_custom=self.font_custom,
                  shelf_scale=self.imm.shelf_scale,
                  album_order=self.album_order,
-                 hidden_albums=sorted(self.hidden_albums),
+                 hidden_albums=sorted(self.hidden_albums), scratch_raw=self.imm.scratch_raw,
                  linked_albums=self.linked_albums,
                  win_pos=self._capture_win_pos())
         try:
@@ -923,15 +923,14 @@ class Main(QMainWindow):
         self.vol.valueChanged.connect(lambda v: setattr(self.eng, 'volume', (v / 100) ** 2))
         self.b_mini = self.btn('', 'Мини-режим (Ctrl+M)', self.toggle_mini, icon='mini')
         self.b_help = self.btn('', 'Горячие клавиши', self.show_help, icon='keyboard')
-        self.b_font = self.btn('Aa', tr('Шрифт интерфейса'), self.choose_font)
-        self.extra = [self.b_shuf, self.b_rep, self.b_fav, self.vol, self.b_help, self.b_font]
+        self.extra = [self.b_shuf, self.b_rep, self.b_fav, self.vol, self.b_help]
         self.vol_icon = QLabel()
         self.vol_icon.setPixmap(make_icon('volume', '#e0dce8').pixmap(18, 18))
         self.extra.append(self.vol_icon)
         for w in (self.b_shuf, self.b_prev, self.b_play, self.b_next, self.b_rep, self.t_cur):
             bl.addWidget(w)
         bl.addWidget(self.seek, 1)
-        for w in (self.t_tot, self.b_fav, self.vol_icon, self.vol, self.b_mini, self.b_help, self.b_font):
+        for w in (self.t_tot, self.b_fav, self.vol_icon, self.vol, self.b_mini, self.b_help):
             bl.addWidget(w)
         main.addWidget(bar)
 
@@ -978,27 +977,6 @@ class Main(QMainWindow):
             self.lyrics.set_size(self.lyrics.fsize)
         if hasattr(self, 'imm'):
             self.imm.on_font_changed()
-
-    def choose_font(self):
-        m = QMenu(self)
-        a0 = m.addAction(tr("По умолчанию (Mom's Typewriter)"))
-        a1 = m.addAction(tr('Выбрать из установленных…'))
-        a2 = m.addAction(tr('Загрузить файл шрифта (.ttf / .otf)…'))
-        a3 = m.addAction(tr('Системный (Segoe UI)'))
-        r = m.exec(QCursor.pos())
-        if r == a0:
-            self.apply_default_font()
-        elif r == a1:
-            res = QFontDialog.getFont(QFont(self.font_family), self, tr('Шрифт интерфейса'))
-            ok, f = res if isinstance(res[0], bool) else (res[1], res[0])
-            if ok:
-                self.apply_font(f.family(), '', custom=True)
-        elif r == a2:
-            path, _ = QFileDialog.getOpenFileName(self, tr('Файл шрифта'), '', tr('Шрифты (*.ttf *.otf)'))
-            if path:
-                self.apply_font(None, path, custom=True)
-        elif r == a3:
-            self.apply_font('Segoe UI', '', custom=True)
 
     def is_imm(self):
         return True

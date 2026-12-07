@@ -385,6 +385,18 @@ def _link(p, c, w):
     p.drawPath(b)
     _line(p, 9.5, 14.5, 14.5, 9.5)
 
+def _tv_169(p, c, w):
+    _stroke(p, c, w)
+    p.drawRoundedRect(QRectF(2.5, 5.5, 19, 11.5), 2.0, 2.0)
+    _line(p, 12, 17, 12, 20)
+    _line(p, 8, 20, 16, 20)
+
+
+def _tv_43(p, c, w):
+    _stroke(p, c, w)
+    p.drawRoundedRect(QRectF(4, 4.5, 16, 13), 2.0, 2.0)
+    _line(p, 12, 17.5, 12, 20)
+    _line(p, 8, 20, 16, 20)
 
 ICONS = {
     'play': _play, 'pause': _pause, 'prev': _prev, 'next': _next, 'shuffle': _shuffle,
@@ -396,6 +408,7 @@ ICONS = {
     'focus': _focus, 'note': _note, 'disc': _disc, 'plus': _plus, 'font': _font,
     'refresh': _refresh, 'check': _check, 'edit': _edit,
     'cassette': _cassette, 'tv_expand': _tv_expand, 'tv_shrink': _tv_shrink, 'link': _link,
+    'tv_169': _tv_169, 'tv_43': _tv_43,
 }
 
 
