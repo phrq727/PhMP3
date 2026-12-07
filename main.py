@@ -1511,6 +1511,10 @@ class Main(QMainWindow):
         pm = QPixmap()
         if emb:
             pm.loadFromData(emb)
+        elif not is_video(p):
+            cf = find_cover_file(p)
+            if cf:
+                pm = QPixmap(cf)
         self._has_real_cover = not pm.isNull()
         self.cover_pix = pm if self._has_real_cover else placeholder()
         self.update_cover()
