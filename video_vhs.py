@@ -56,6 +56,50 @@ def video_duration(path):
         pass
     return 0.0
 
+AUTO_RATIO_THRESHOLD = 1.55   # ширина/высота: >= → 16:9, меньше → 4:3
+_ASPECT_CACHE = {}
+
+
+def video_aspect(path):
+    """Пропорции кадра (ширина/высота) из заголовка файла, без декодирования. None, если не вышло."""
+    if path in _ASPECT_CACHE:
+        return _ASPECT_CACHE[path]
+    res = None
+    try:
+        import av
+        with av.open(path) as container:
+            vs = container.streams.video[0]
+            w, h = float(vs.width), float(vs.height)
+            sar = float(vs.sample_aspect_ratio) if vs.sample_aspect_ratio else 1.0
+            try:
+                rot = int(float(vs.metadata.get('rotate', 0))) % 360
+            except Exception:
+                rot = 0
+            if rot in (90, 270):
+                w, h = h, w
+            if h > 0 and w > 0:
+                res = (w * sar) / h
+    except Exception:
+        res = None
+    _ASPECT_CACHE[path] = res
+    return res
+
+
+_ASPECT_BUSY = set()
+
+
+def video_aspect_prefetch(path):
+    """Читает пропорции видео в фоне, чтобы не фризить интерфейс."""
+    if path in _ASPECT_CACHE or path in _ASPECT_BUSY:
+        return
+    _ASPECT_BUSY.add(path)
+
+    def run():
+        try:
+            video_aspect(path)
+        finally:
+            _ASPECT_BUSY.discard(path)
+    threading.Thread(target=run, daemon=True).start()
 
 def video_thumb_image(path, max_side=480):
     """Достаёт один кадр-превью (QImage, безопасно из фонового потока), если у папки нет своей обложки."""
@@ -452,7 +496,15 @@ class VhsStage:
         self._rb_hov = 0.0
         self._rb_on = False
         self._ratio_old = '16:9'
+        self._auto_pending = None
+        self._pending_swap = None
+        self._pend_want = False
         self._reshape_resume = False
+        self._reshape_new = False    # смена формата идёт вместе со сменой кассеты
+        self._dec_pending = False    # декодер нового клипа ещё не открыт
+        self._old_path = None
+        self._aspect_wait = None     # путь, пропорции которого читаются в фоне
+        self._acc_key = None         # «устоявшийся» акцент для кэша корпуса ТВ
 
     # ---------- состояние
     def is_video_mode(self):
@@ -465,13 +517,20 @@ class VhsStage:
         return self.state != 'idle'
 
     def hold_audio(self):
+        if self._aspect_wait is not None:
+            return True
         """Не даём Loader сразу запускать звук, пока кассета ещё едет при смене клипа."""
+        if self.state == 'reshaping' and self._reshape_new:
+            return not self._started_video
         return self.state in ('entering', 'swapping') and not self._started_video
 
     def on_audio_ready(self, autoplay=True):
+        if self.state == 'reshaping' and self._pending_swap:
+            self._pend_want = bool(autoplay)
         self._audio_ready = True
         self._want_autoplay = bool(autoplay)
-        if self._started_video and self.state in ('entering', 'swapping', 'playing'):
+        if self._started_video and (self.state in ('entering', 'swapping', 'playing')
+                                    or (self.state == 'reshaping' and self._reshape_new)):
             if self._want_autoplay:
                 eng = self.v.main.eng
                 if self._restart_pos or eng.ended or (eng.data is not None and eng.pos >= len(eng.data)):
@@ -532,6 +591,8 @@ class VhsStage:
         eng.vinyl_brake = bool(self.v.vinyl)
         eng.playing = False
         m.upd_play()
+        self._auto_pending = None
+        self._auto_apply_instant(path)
         self.state = 'entering'
         self.t = 0.0
         self.dec.open(path, start_pos=start_pos)
@@ -549,6 +610,8 @@ class VhsStage:
         self._scrubbing = False
         self._seek_pulse = 0.0
         m.eng.vinyl_brake = False
+        self._auto_pending = None
+        self._auto_apply_instant(path)
         self.state = 'playing'
         self.t = 1.0
         self.dec.open(path, start_pos=0.0)
@@ -563,8 +626,29 @@ class VhsStage:
             eng.playing = True
             self.v.main.upd_play()
         self._reshape_resume = False
+        self._pending_swap = None
+        if self._reshape_new:
+            self._reshape_new = False
+            self._dec_pending = False
+            self._cur_path = self._old_path
+            self._cur_label = self._prev_label
         self.state = 'playing'
         self.t = 1.0
+
+    def _auto_ratio(self, path):
+        """'16:9' / '4:3' для видео в режиме «Авто», иначе None."""
+        if not getattr(self.v, 'tv_auto', False) or not path:
+            return None
+        a = video_aspect(path)
+        if a is None:
+            return None
+        return '16:9' if a >= AUTO_RATIO_THRESHOLD else '4:3'
+
+    def _auto_apply_instant(self, path):
+        r = self._auto_ratio(path)
+        if r and r != self.v.tv_ratio:
+            self.v.tv_ratio = r
+            self._body_cache.clear()
 
     def start_ratio_change(self, old_ratio):
         """Смена формата ТВ с анимацией (кассета стоит, плеер на экране)."""
@@ -612,7 +696,16 @@ class VhsStage:
         self.v.player.update()
 
     def on_track_changed(self, path):
+        self._aspect_wait = None
+        if (path and is_video(path) and getattr(self.v, 'tv_auto', False)
+                and path not in _ASPECT_CACHE
+                and (self.state in ('entering', 'playing', 'swapping', 'reshaping') or self.v.auto_vhs)):
+            # пропорции ещё не известны: читаем в фоне, а step() повторит вызов
+            self._aspect_wait = path
+            video_aspect_prefetch(path)
+            return
         self._finish_reshape()
+        self._pending_swap = None
         vis = self.v.player.isVisible()
         if self.state not in ('entering', 'playing', 'swapping'):
             if self.v.auto_vhs and is_video(path):
@@ -631,13 +724,46 @@ class VhsStage:
             self.enter_instant(path)
             return
         m = self.v.main
+        r = self._auto_ratio(path)
+        if self.state == 'playing' and r and r != self.v.tv_ratio:
+            # сначала плавно меняем формат ТВ (старая кассета на месте), потом меняем кассету
+            self._pending_swap = path
+            self._pend_want = bool(m.eng.playing or m.pending[1])
+            m.eng.vinyl_brake = False
+            m.eng.playing = False
+            m.upd_play()
+            self._scrubbing = False
+            self._seek_pulse = 0.0
+            self._reshape_resume = False
+            self._reshape_new = True
+            self._dec_pending = True
+            self._old_path = self._cur_path
+            self._cur_path = path
+            self._prev_label = self._cur_label or m.name_of(path)
+            self._cur_label = m.name_of(path)
+            self._started_video = False
+            self._restart_pos = True
+            self._audio_ready = m.eng.data is not None
+            self._want_autoplay = self._pend_want
+            self._ratio_old = self.v.tv_ratio
+            self.v.tv_ratio = r
+            self._body_cache.clear()
+            self.state = 'reshaping'
+            self.t = 0.0
+            self.v.player.update()
+            return
+        self._auto_apply_instant(path)
+        self._begin_swap(path, bool(m.eng.playing or m.pending[1]))
+
+    def _begin_swap(self, path, want_autoplay):
+        m = self.v.main
         self._cur_path = path
         self._prev_label = self._cur_label or m.name_of(path)
         self._cur_label = m.name_of(path)
         self._started_video = False
         self._restart_pos = True
         self._audio_ready = m.eng.data is not None
-        self._want_autoplay = bool(m.eng.playing or m.pending[1])
+        self._want_autoplay = bool(want_autoplay)
         m.eng.vinyl_brake = False
         m.eng.playing = False
         m.upd_play()
@@ -675,6 +801,10 @@ class VhsStage:
         m = self.v.main
         eng = m.eng
         self._vhs_clock += dt
+        if self._aspect_wait is not None and self._aspect_wait in _ASPECT_CACHE:
+            pw, self._aspect_wait = self._aspect_wait, None
+            if pw == m.cur:
+                self.on_track_changed(pw)
         if self._seek_pulse > 0.0:
             self._seek_pulse = max(0.0, self._seek_pulse - dt)
 
@@ -687,7 +817,7 @@ class VhsStage:
             self._btn_hov = tgt
 
         # кнопка формата: выезжает из кнопки кассеты в режиме видео и въезжает обратно
-        rb_tgt = 1.0 if self.is_video_mode() else 0.0
+        rb_tgt = 1.0 if (self.is_video_mode() and not self.v.tv_auto) else 0.0
         if abs(self._rb_u - rb_tgt) > 0.002:
             stp = dt / 0.45
             self._rb_u = min(rb_tgt, self._rb_u + stp) if rb_tgt > self._rb_u else max(rb_tgt, self._rb_u - stp)
@@ -740,6 +870,17 @@ class VhsStage:
         elif self.state == 'reshaping':
             animating = True
             self.t = min(1.0, self.t + dt / self.RATIO_DUR)
+            if self._reshape_new:
+                if self._dec_pending and self.t >= 0.16:   # старый ЭЛТ уже погас
+                    self._dec_pending = False
+                    self.dec.open(self._cur_path, start_pos=0.0)
+                if self.t >= 0.80 and not self._started_video:
+                    self._started_video = True
+                    eng.vinyl_brake = False
+                    if self._audio_ready and self._want_autoplay:
+                        eng.play_from_start()
+                        m.upd_play()
+                        self._want_autoplay = False
             if self.t >= 0.80 and self._reshape_resume:
                 self._reshape_resume = False
                 if eng.data is not None:
@@ -748,6 +889,9 @@ class VhsStage:
             if self.t >= 1.0:
                 self.state = 'playing'
                 self.t = 1.0
+                if self._reshape_new:
+                    self._reshape_new = False
+                    self._pending_swap = None
         elif self.state == 'exiting':
             animating = True
             self.t = min(1.0, self.t + dt / self.EXIT_DUR)
@@ -766,7 +910,8 @@ class VhsStage:
 
         # синхронизация видеокадров с аудиопозицией
         new_frame = False
-        if player_vis and self.state in ('entering', 'playing', 'swapping'):
+        if player_vis and (self.state in ('entering', 'playing', 'swapping')
+                           or (self.state == 'reshaping' and self._reshape_new and not self._dec_pending)):
             if self._scrubbing:
                 self.dec.sync(self._scrub_pos, scrubbing=True)
             else:
@@ -807,7 +952,7 @@ class VhsStage:
         return QRectF(r.left() + (r.width() + 10.0) * u, r.top(), r.width(), r.height())
 
     def _rb_clickable(self):
-        return self._rb_u > 0.97 and self.can_show_toggle()
+        return self._rb_u > 0.97 and self.can_show_toggle() and not self.v.tv_auto
 
     def layout_rects(self, ratio=None):
         """Точная 2D-геометрия: ЭЛТ (16:9 или 4:3) сверху на плоском магнитофоне, по центру PlayerPage."""
@@ -890,7 +1035,8 @@ class VhsStage:
         by0 = tv_r.top() - 6.0
         bw = max(tv_r.right(), vcr_r.right()) - bx0 + 6.0
         bh = vcr_r.bottom() - by0 + 10.0
-        key = (int(round(bw)), int(round(bh)), bool(power_on), self.v.accent.rgb(), round(dpr, 2))
+        acc_k = self._acc_key if self._acc_key is not None else self.v.accent.rgb()
+        key = (int(round(bw)), int(round(bh)), bool(power_on), acc_k, round(dpr, 2))
         cached = self._body_cache.get(key)
         if cached is not None:
             return cached, QPointF(bx0, by0)
@@ -1264,6 +1410,7 @@ class VhsStage:
         # ---------- смена формата 16:9 <-> 4:3: кассета остаётся на месте, телевизоры меняются
     def _paint_reshape(self, p):
         t = self.t
+        old_lbl = self._prev_label if self._reshape_new else self._cur_label
         n_tv, n_scr, n_neck, n_vcr, n_slot = self.layout_rects()
         o_tv, o_scr, o_neck, o_vcr, o_slot = self.layout_rects(self._ratio_old)
 
@@ -1310,7 +1457,7 @@ class VhsStage:
             pm, pos = self._body_pm(o_tv, o_scr, o_neck, o_vcr, o_slot, t < 0.14)
             p.drawPixmap(pos, pm)
             if t < 0.28:
-                self._paint_slot_label(p, o_slot, self._cur_label, 1.0 - _ease_out(_seg(t, 0.12, 0.28)))
+                self._paint_slot_label(p, o_slot, old_lbl, 1.0 - _ease_out(_seg(t, 0.12, 0.28)))
             p.restore()
         if s > 0.01:
             p.save()
@@ -1321,24 +1468,38 @@ class VhsStage:
             p.drawPixmap(pos, pm)
             p.restore()
 
-        # кассета: выезжает из старой щели, висит на месте, входит в новую щель
+        # кассета: выезжает из старой щели -> (старая уезжает, новая едет) -> входит в новую щель
         cw = o_slot.width() * 1.18
         ch = cw * 0.62
         ex = QRectF(o_slot.center().x() - cw * 0.5, o_slot.center().y() - ch * 0.5 + 14.0, cw, ch)
+        nex = QRectF(n_slot.center().x() - cw * 0.5, n_slot.center().y() - ch * 0.5 + 14.0, cw, ch)
+        new_cass = self._reshape_new
+        src = nex if new_cass else ex
         if 0.12 <= t < 0.28:
             u = _ease_out(_seg(t, 0.12, 0.28))
             h_cur = _lerp(o_slot.height() * 0.72, ch, u)
             w_cur = _lerp(o_slot.width() - 8.0, cw, u)
             y = _lerp(o_slot.center().y() - h_cur * 0.5, ex.top(), u)
             self._paint_cassette_full(p, QRectF(o_slot.center().x() - w_cur * 0.5, y, w_cur, h_cur),
-                                      self._cur_label, 0.25 + 0.75 * u)
+                                      old_lbl, 0.25 + 0.75 * u)
         elif 0.28 <= t < 0.62:
-            self._paint_cassette_full(p, ex, self._cur_label, 1.0)
+            if not new_cass:
+                self._paint_cassette_full(p, ex, self._cur_label, 1.0)
+            elif t < 0.44:
+                # старая кассета уезжает влево
+                u = _ease_inout(_seg(t, 0.28, 0.44))
+                x = _lerp(ex.left(), o_vcr.left() - cw - 60.0, u)
+                self._paint_cassette_full(p, QRectF(x, ex.top(), cw, ch), old_lbl, 1.0 - u)
+            else:
+                # новая кассета приезжает справа к новому магнитофону
+                u = _ease_out(_seg(t, 0.44, 0.62))
+                x = _lerp(n_vcr.right() + 60.0, nex.left(), u)
+                self._paint_cassette_full(p, QRectF(x, nex.top(), cw, ch), self._cur_label, u)
         elif 0.62 <= t < 0.80:
             u = _ease_inout(_seg(t, 0.62, 0.80))
             h_cur = _lerp(ch, n_slot.height() * 0.72, u)
             w_cur = _lerp(cw, n_slot.width() - 8.0, u)
-            y = _lerp(ex.top(), n_slot.center().y() - h_cur * 0.5, u)
+            y = _lerp(src.top(), n_slot.center().y() - h_cur * 0.5, u)
             self._paint_cassette_full(p, QRectF(n_slot.center().x() - w_cur * 0.5, y, w_cur, h_cur),
                                       self._cur_label, 1.0 - u * 0.85)
             self._paint_slot_label(p, n_slot, self._cur_label, _seg(u, 0.45, 1.0))

@@ -1,11 +1,13 @@
 # fs_ui.py — окна и действия для файловых операций библиотеки PhPlayer:
 # новые альбомы, обложки, копирование / перенос / переименование / удаление (в Корзину), выделение треков, Ctrl+Z.
 import os
+from types import SimpleNamespace
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImageReader
+from PySide6.QtCore import Qt, QTimer, QBuffer, QByteArray, QIODevice
+from PySide6.QtGui import QImageReader, QImage, QPixmap
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton,
-                               QInputDialog, QMessageBox, QFileDialog, QCheckBox, QMenu)
+                               QInputDialog, QMessageBox, QFileDialog, QCheckBox, QMenu,
+                               QLineEdit, QLabel, QFormLayout, QApplication)
 
 import fileops
 from i18n import tr
@@ -77,6 +79,110 @@ class FolderPicker(QDialog):
         if it is not None:
             self.path = it.data(Qt.UserRole)
             self.accept()
+
+def _img_to_bytes(img):
+    """QImage -> байты для тега: максимум 1200 px, PNG если есть прозрачность, иначе JPEG."""
+    if img.isNull():
+        return None
+    if max(img.width(), img.height()) > 1200:
+        img = img.scaled(1200, 1200, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.WriteOnly)
+    if img.hasAlphaChannel():
+        img.save(buf, 'PNG')
+    else:
+        img.save(buf, 'JPEG', 92)
+    buf.close()
+    return bytes(ba)
+
+
+class MetaDialog(QDialog):
+    """Окно «Метаданные»: название, исполнитель, альбом, год, номер трека и обложка."""
+
+    def __init__(self, v, path, tags, cover):
+        super().__init__(v)
+        self.setWindowTitle(tr('Метаданные'))
+        self.setMinimumWidth(560)
+        self.cover = cover
+        self.cover_changed = False
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.pic = QLabel()
+        self.pic.setFixedSize(160, 160)
+        self.pic.setAlignment(Qt.AlignCenter)
+        top.addWidget(self.pic)
+        side = QVBoxLayout()
+        for text, fn in ((tr('Выбрать обложку…'), self.pick),
+                         (tr('Вставить из буфера'), self.paste),
+                         (tr('Убрать обложку'), self.clear)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            side.addWidget(b)
+        side.addStretch()
+        top.addLayout(side)
+        top.addStretch()
+        lay.addLayout(top)
+        form = QFormLayout()
+        self.ed = {}
+        for key, label in (('title', 'Название'), ('artist', 'Исполнитель'), ('album', 'Альбом'),
+                           ('year', 'Год'), ('track', 'Трек №')):
+            e = QLineEdit(tags.get(key, ''))
+            e.setMinimumWidth(380)
+            self.ed[key] = e
+            form.addRow(tr(label), e)
+        lay.addLayout(form)
+        row = QHBoxLayout()
+        row.addStretch()
+        b_no = QPushButton(tr('Отмена'))
+        b_no.clicked.connect(self.reject)
+        b_ok = QPushButton(tr('Сохранить'))
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept)
+        row.addWidget(b_no)
+        row.addWidget(b_ok)
+        lay.addLayout(row)
+        self.ed['title'].setFocus()
+        self._show()
+
+    def values(self):
+        return {k: e.text() for k, e in self.ed.items()}
+
+    def _show(self):
+        pm = QPixmap()
+        if self.cover:
+            pm.loadFromData(self.cover)
+        if pm.isNull():
+            self.pic.setPixmap(QPixmap())
+            self.pic.setText(tr('Нет обложки'))
+        else:
+            self.pic.setText('')
+            self.pic.setPixmap(pm.scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _set(self, img):
+        data = _img_to_bytes(img)
+        if data:
+            self.cover, self.cover_changed = data, True
+            self._show()
+
+    def pick(self, *_):
+        fn, _f = QFileDialog.getOpenFileName(self, tr('Выбрать обложку…'), '',
+                                             'Images (*.jpg *.jpeg *.png *.webp *.bmp *.gif)')
+        if fn:
+            self._set(QImage(fn))
+
+    def paste(self, *_):
+        cb = QApplication.clipboard()
+        img = cb.image()
+        if img.isNull() and cb.mimeData().hasUrls():
+            u = cb.mimeData().urls()[0]
+            if u.isLocalFile():
+                img = QImage(u.toLocalFile())
+        self._set(img)
+
+    def clear(self, *_):
+        self.cover, self.cover_changed = None, True
+        self._show()
 
 
 class FsMixin:
@@ -193,8 +299,8 @@ class FsMixin:
         return dlg.path if ok else None
 
     # ---------- меню
-    def track_menu(self, row, pos):
-        paths = self.sel_paths(row.path)
+    def track_menu(self, row, pos, single=False):
+        paths = [row.path] if single else self.sel_paths(row.path)
         n = len(paths)
         menu = QMenu(self)
         a_play = menu.addAction(tr('Играть'))
@@ -206,6 +312,8 @@ class FsMixin:
         a_move = menu.addAction(tr('Переместить в альбом…'))
         a_ren = menu.addAction(tr('Переименовать…'))
         a_ren.setEnabled(n == 1)
+        a_meta = menu.addAction(tr('Метаданные…'))
+        a_meta.setEnabled(n == 1 and not self.lib.is_video(paths[0]))
         menu.addSeparator()
         a_del = menu.addAction(tr('Удалить') + (f' ({n})' if n > 1 else ''))
         r = menu.exec(pos)
@@ -226,8 +334,59 @@ class FsMixin:
             self.fs_pick_transfer(paths, move=True)
         elif r == a_ren:
             self.fs_rename(paths[0])
+        elif r == a_meta:
+            self.edit_meta(paths[0])
         elif r == a_del:
             self.fs_delete(paths)
+
+    def reset_top_plays(self, *_):
+        """Кнопка «Сбросить» на странице «Популярное»: обнуляет счётчики у ВСЕХ треков (с подтверждением)."""
+        m = self.main
+        if not self._confirm(tr('Сбросить статистику?'),
+                             tr('Сбросить счётчики прослушиваний у всех треков? Это нельзя отменить.'),
+                             tr('Сбросить')):
+            return
+        m.plays.clear()
+        m.save_state()
+        # страница «Популярное» перерисуется сама (следит за сигнатурой plays в _poll)
+        m.statusBar().showMessage(tr('Статистика прослушиваний сброшена'), 4000)
+
+    def track_menu_current(self, pos):
+        """ПКМ по названию трека в шапке: то же меню, что у строки в списке, для играющего трека."""
+        p = self.main.cur
+        if p:
+            self.track_menu(SimpleNamespace(path=p, ctx_playlist=None), pos, single=True)
+
+    def edit_meta(self, path):
+        m = self.main
+        if not os.path.exists(path):
+            self._warn(tr('Файл не найден: ') + os.path.basename(path))
+            return
+        tags, cover = self.lib.read_tags(path)
+        dlg = MetaDialog(self, path, tags, cover)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        was_cur = (m.cur == path)
+        pos, was_playing = 0.0, False
+        if was_cur:                       # трек играет: останавливаем на время записи
+            pos = m.eng.position()
+            was_playing = m.eng.playing
+            m.eng.playing = False
+            m.eng.clear()
+        err = self.lib.write_tags(path, dlg.values(), dlg.cover, dlg.cover_changed)
+        if was_cur:                       # и продолжаем с той же позиции
+            m.play_path(path, push=False, from_pos=pos, autoplay=was_playing)
+            self._on_track(path)          # обновить название / обложку в шапке и на плеере
+        if err:
+            self._warn(tr('Не удалось сохранить: ') + err)
+            return
+        self.cover_cache.clear()
+        vsb = self.shelf.verticalScrollBar()
+        sv = vsb.value()
+        self._fill_shelf()
+        vsb.setValue(sv)
+        m.statusBar().showMessage(tr('Метаданные сохранены'), 4000)
+
 
     def album_menu(self, dpath, pos):
         if dpath not in self.dirs:

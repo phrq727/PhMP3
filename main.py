@@ -8,7 +8,7 @@ import sounddevice as sd
 import miniaudio
 import mutagen
 from mutagen.flac import FLAC, Picture
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4Cover
 from scipy.signal import sosfilt
 
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF, QSize, QEvent, QUrl
@@ -490,6 +490,93 @@ def read_meta(path):
         pass
     return artist, cover
 
+def read_tags(path):
+    """Теги для окна метаданных: ({title, artist, album, year, track}, байты обложки или None).
+    Если тега «название» нет — подставляется ПОЛНОЕ имя файла (чтобы вручную вырезать исполнителя)."""
+    t = {'title': '', 'artist': '', 'album': '', 'year': '', 'track': ''}
+    try:
+        e = mutagen.File(path, easy=True)
+        if e is not None and e.tags is not None:
+            def g(k):
+                v = e.get(k)
+                return str(v[0]).strip() if v else ''
+            t['title'], t['artist'], t['album'] = g('title'), g('artist'), g('album')
+            t['year'] = g('date')[:4]
+            t['track'] = g('tracknumber').split('/')[0]
+    except Exception:
+        pass
+    if not t['title']:
+        t['title'] = os.path.splitext(os.path.basename(path))[0]
+    return t, read_meta(path)[1]
+
+
+def write_tags(path, tags, cover, cover_changed):
+    """Пишет теги (и обложку, если cover_changed) в аудиофайл. Возвращает '' или текст ошибки."""
+    try:
+        e = mutagen.File(path, easy=True)
+        if e is None:
+            return tr('формат не поддерживается')
+        if e.tags is None:
+            e.add_tags()
+
+        def put(k, val):
+            val = (val or '').strip()
+            if val:
+                e[k] = [val]
+            elif k in e:
+                del e[k]
+        put('title', tags.get('title'))
+        put('artist', tags.get('artist'))
+        put('album', tags.get('album'))
+        put('date', tags.get('year'))
+        put('tracknumber', tags.get('track'))
+        from mutagen.mp3 import MP3
+        if isinstance(e, MP3):
+            e.save(v2_version=3)   # Windows лучше читает ID3v2.3
+        else:
+            e.save()
+        if not cover_changed:
+            return ''
+        from mutagen.mp3 import MP3
+        from mutagen.id3 import APIC
+        f = mutagen.File(path)
+        mime = 'image/png' if (cover and cover[:4] == b'\x89PNG') else 'image/jpeg'
+        if isinstance(f, FLAC):
+            f.clear_pictures()
+            if cover:
+                pic = Picture()
+                pic.type, pic.mime, pic.data = 3, mime, cover
+                f.add_picture(pic)
+            f.save()
+        elif isinstance(f, MP4):
+            if f.tags is None:
+                f.add_tags()
+            if cover:
+                fmt = MP4Cover.FORMAT_PNG if mime == 'image/png' else MP4Cover.FORMAT_JPEG
+                f.tags['covr'] = [MP4Cover(cover, imageformat=fmt)]
+            elif 'covr' in f.tags:
+                del f.tags['covr']
+            f.save()
+        elif isinstance(f, MP3):
+            if f.tags is None:
+                f.add_tags()
+            f.tags.delall('APIC')
+            if cover:
+                f.tags.add(APIC(encoding=1, mime=mime, type=3, desc='Cover', data=cover))
+            f.save()
+        elif f is not None and f.tags is not None:      # ogg / opus
+            if cover:
+                pic = Picture()
+                pic.type, pic.mime, pic.data = 3, mime, cover
+                f['metadata_block_picture'] = [base64.b64encode(pic.write()).decode('ascii')]
+            elif 'metadata_block_picture' in f:
+                del f['metadata_block_picture']
+            f.save()
+        else:
+            return tr('формат не поддерживается')
+        return ''
+    except Exception as ex:
+        return str(ex)
 
 def read_duration(path):
     try:
@@ -771,7 +858,7 @@ class Main(QMainWindow):
                  shuffle=self.shuffle, repeat=self.repeat, playlist=self.playlist, favs=sorted(self.favs),
                  heard=sorted(self.heard), plays=self.plays, fsize=self.lyrics.fsize,
                  audio_device=self.eng.device_name, analog_fx=self.eng.analog_fx,
-                 vinyl=self.imm.vinyl, auto_vhs=self.imm.auto_vhs, vhs_restart=self.imm.vhs_restart, vinyl_restart=self.imm.vinyl_restart, tv_ratio=self.imm.tv_ratio, lang=i18n.LANG,
+                 vinyl=self.imm.vinyl, auto_vhs=self.imm.auto_vhs, vhs_restart=self.imm.vhs_restart, vinyl_restart=self.imm.vinyl_restart, tv_ratio=self.imm.tv_ratio, tv_auto=self.imm.tv_auto, lang=i18n.LANG,
                  grunge=self.imm.grunge,
                  font=self.font_family, font_file=self.font_file, font_custom=self.font_custom,
                  shelf_scale=self.imm.shelf_scale,
@@ -1504,7 +1591,9 @@ class Main(QMainWindow):
 
     def update_track_ui(self, p):
         artist, emb = read_meta(p)
-        album = os.path.basename(os.path.dirname(p))
+        _dir = os.path.dirname(p)
+        _nrm = lambda x: os.path.normcase(os.path.normpath(x or ''))
+        album = '' if (self.root and _nrm(_dir) == _nrm(self.root)) else os.path.basename(_dir)
         title, sub = self.clean_meta(self.name_of(p), artist, album)
         self.lbl_title.setText(title)
         self.lbl_sub.setText(sub)
@@ -2021,10 +2110,12 @@ class Main(QMainWindow):
             self.play_path(first)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
+        if e.mimeData().hasUrls() and not e.mimeData().hasFormat('application/x-phmp3-tracks'):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        if e.mimeData().hasFormat('application/x-phmp3-tracks'):
+            return
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if paths:
             self.open_paths(paths)
