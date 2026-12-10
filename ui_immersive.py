@@ -21,6 +21,9 @@ import i18n
 from i18n import tr
 from fs_ui import FsMixin, MIME, MIME_ALBUM, mime_paths
 from video_vhs import VhsStage, is_video, video_thumb_image
+from fx_ui import CompPage
+from tonearm import Tonearm, A_OUT
+import theme
 
 FONT = 'Segoe UI'
 DEFAULT_ACCENT = '#8469b8'
@@ -29,8 +32,8 @@ TOP_DIR = '__top__'
 TOP_MIN_PLAYS = 10   # сколько прослушиваний нужно, чтобы трек попал в «Популярное»
 PITCH_SNAP = 2.5  # «магнит» фейдера скорости к нулю, в процентах
 
-BG_MAIN = QColor('#08070b')
-BG_SIDE = QColor('#0a090e')
+BG_MAIN = QColor('#000000' if theme.black() else '#08070b')
+BG_SIDE = QColor('#000000' if theme.black() else '#0a090e')
 COL_TEXT = QColor('#e6e1f0')
 COL_SUB = QColor('#90899e')
 COL_DIM = QColor('#5c5669')
@@ -91,7 +94,7 @@ class CheckBox(QCheckBox):
         p.end()
 
 
-def apply_soft_text(widget, color=QColor(174, 158, 214, 92), blur=6.5):
+def apply_soft_text(widget, color=theme.tint(QColor(174, 158, 214, 92)), blur=6.5):
     eff = QGraphicsDropShadowEffect(widget)
     eff.setBlurRadius(blur)
     eff.setOffset(0.0, 0.0)
@@ -675,7 +678,7 @@ def name_placeholder(name, size=360):
     p.setFont(f)
     ch = next((c for c in name if c.isalnum()), '♪').upper()
     draw_glow_text(p, QRectF(0, 0, size, size), Qt.AlignCenter, ch,
-                   QColor(226, 220, 238, 175), QColor(140, 114, 196, 120), spread=2.2)
+                   QColor(226, 220, 238, 175), theme.tint(QColor(140, 114, 196, 120)), spread=2.2)
     p.end()
     return pm
 
@@ -735,7 +738,7 @@ def top_placeholder(size=360):
         (0.50, 0.50, 0.56, QColor(96, 72, 152, 165)),
         (0.36, 0.44, 0.36, QColor(72, 52, 114, 130)),
         (0.64, 0.60, 0.40, QColor(82, 58, 128, 125)),
-        (0.50, 0.48, 0.28, QColor(152, 124, 206, 125)),
+        (0.50, 0.48, 0.28, theme.tint(QColor(152, 124, 206, 125))),
     ):
         g = QRadialGradient(size * cx, size * cy, size * rr)
         g.setColorAt(0.0, col)
@@ -770,7 +773,7 @@ def top_placeholder(size=360):
 
 
 def dominant(pix):
-    base = QColor(DEFAULT_ACCENT)
+    base = theme.base()
     try:
         img = pix.scaled(24, 24, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).toImage()
         px = []
@@ -798,6 +801,8 @@ def make_bg(src, w, h):
     w, h = max(1, w), max(1, h)
     out = QPixmap(w, h)
     out.fill(BG_MAIN)
+    if theme.black():
+        return out
     if src is not None and not src.isNull():
         t = square_thumb(src, 16)
         mid = t.scaled(max(8, w // 12), max(8, h // 12), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
@@ -808,14 +813,14 @@ def make_bg(src, w, h):
         p.setOpacity(1.0)
         p.fillRect(out.rect(), QColor(7, 6, 10, 195))
         g = QRadialGradient(w * 0.55, h * 0.35, max(w, h) * 0.78)
-        g.setColorAt(0, QColor(42, 32, 64, 42))
+        g.setColorAt(0, theme.tint(QColor(42, 32, 64, 42)))
         g.setColorAt(1, QColor(0, 0, 0, 195))
         p.fillRect(out.rect(), g)
         p.end()
     else:
         p = QPainter(out)
         g = QRadialGradient(w * 0.45, h * 0.2, max(w, h) * 0.85)
-        g.setColorAt(0, with_alpha(QColor(DEFAULT_ACCENT), 34))
+        g.setColorAt(0, with_alpha(theme.base(), 34))
         g.setColorAt(1, QColor(0, 0, 0, 0))
         p.fillRect(out.rect(), g)
         p.end()
@@ -911,7 +916,7 @@ class Panel(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(QColor(210, 202, 226, 36), 1))
-        p.setBrush(QColor(11, 10, 15, 240))
+        p.setBrush(theme.dark(11, 10, 15, 240))
         p.drawRoundedRect(r, self.radius, self.radius)
         clip = QPainterPath()
         clip.addRoundedRect(r, self.radius, self.radius)
@@ -1375,7 +1380,7 @@ class ActionButton(QAbstractButton):
             if self.hov > 0.01:
                 p.save()
                 p.setOpacity(self.hov * 0.50)
-                paint_textured_fill(p, r, QColor(184, 174, 210), seed=seed + 13, strength=0.74, fade_right=False)
+                paint_textured_fill(p, r, theme.tint(QColor(184, 174, 210)), seed=seed + 13, strength=0.74, fade_right=False)
                 p.restore()
             fg = QColor(225, 220, 236)
         isz = max(12.0, 16.0 * z)
@@ -1442,7 +1447,7 @@ class NavButton(QAbstractButton):
         elif self.hov > 0.01:
             p.save()
             p.setOpacity(self.hov * 0.44)
-            paint_textured_fill(p, fill_r, QColor(186, 176, 212), seed=seed + 19, strength=0.68, fade_right=True)
+            paint_textured_fill(p, fill_r, theme.tint(QColor(186, 176, 212)), seed=seed + 19, strength=0.68, fade_right=True)
             p.restore()
         col = QColor(248, 244, 255) if on else lerp_color(QColor(178, 172, 192), QColor(238, 234, 248), self.hov)
         ico = QRectF(24, (r.height() - 18) / 2.0, 18, 18)
@@ -1487,7 +1492,7 @@ class LogoButton(QAbstractButton):
         f = QFont(FONT, 30)
         f.setBold(True)
         p.setFont(f)
-        glow = lerp_color(QColor(210, 200, 232), self.v.accent_light(), self.hov)
+        glow = lerp_color(theme.tint(QColor(210, 200, 232)), self.v.accent_light(), self.hov)
         fg = lerp_color(QColor(218, 212, 228), QColor(250, 246, 255), self.hov)
         draw_glow_text(p, r, Qt.AlignCenter, 'PhMP3', fg, glow, spread=2.2, glow_alpha=int(44 + 34 * self.hov))
 
@@ -1817,8 +1822,8 @@ class TopBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         # тёмный полупрозрачный верхний градиент
         g = QLinearGradient(0, 0, 0, self.height())
-        g.setColorAt(0.0, QColor(11, 10, 15, 225))
-        g.setColorAt(1.0, QColor(8, 7, 11, 180))
+        g.setColorAt(0.0, theme.dark(11, 10, 15, 225))
+        g.setColorAt(1.0, theme.dark(8, 7, 11, 180))
         p.fillRect(self.rect(), g)
         # живая миниатюра плеера слева (обложка / винил / ЭЛТ-видео)
         if v.page < 0.999 and not v.hero.isVisible():
@@ -1919,7 +1924,7 @@ class SidePanel(Panel):
         head = QHBoxLayout()
         self.title = QLabel('')
         self.title.setStyleSheet('font-size:16px;font-weight:600;color:#e6e1f0;background:transparent')
-        apply_soft_text(self.title, QColor(180, 162, 224, 110), 7.5)
+        apply_soft_text(self.title, theme.tint(QColor(180, 162, 224, 110)), 7.5)
         close = IconButton(v, 'close', tr('Закрыть (Esc)'), 30, self, pad=0.28)
         close.clicked.connect(v.close_side)
         self.b_edit = IconButton(v, 'edit', tr('Править текст'), 30, self, pad=0.28)
@@ -2005,8 +2010,38 @@ class SidePanel(Panel):
         ql.addWidget(self.qlist, 1)
         ql.addWidget(self.b_clear)
         self.stack.addWidget(qw)
-        self.stack.addWidget(self._build_eq())
+        self.stack.addWidget(self._build_fx())
         self.restyle()
+
+    def _build_fx(self):
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        l.setSpacing(10)
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        st = QStackedWidget()
+        btns = []
+
+        def pick(i):
+            st.setCurrentIndex(i)
+            for j, b in enumerate(btns):
+                b.setChecked(j == i)
+        for i, name in enumerate((tr('Эквалайзер'), tr('Компрессор'))):
+            b = QPushButton(name)
+            b.setObjectName('fxTab')
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=i: pick(i))
+            btns.append(b)
+            row.addWidget(b)
+        row.addStretch()
+        st.addWidget(self._build_eq())
+        st.addWidget(CompPage(self.v.main, CheckBox))
+        l.addLayout(row)
+        l.addWidget(st, 1)
+        pick(0)
+        return w
 
     def _build_eq(self):
         m = self.v.main
@@ -2138,6 +2173,15 @@ class SidePanel(Panel):
             QComboBox QAbstractItemView {{ background: #100e15; color: #e6e1f0; selection-background-color: {a}; }}
             QSlider::groove:vertical {{ width: 3px; background: rgba(255,255,255,0.18); border-radius: 1px; }}
             QSlider::handle:vertical {{ background: {a}; height: 12px; width: 12px; margin: 0 -4px; border-radius: 6px; }}
+            QSlider::groove:horizontal {{ height: 3px; background: rgba(255,255,255,0.18); border-radius: 1px; }}
+            QSlider::sub-page:horizontal {{ background: {a}; border-radius: 1px; }}
+            QSlider::handle:horizontal {{ background: {a}; width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; }}
+            QPushButton#fxTab {{ background: transparent; padding: 2px 0 4px 0; font-size: 15px; font-weight: 600;
+                                color: rgba(226,220,238,0.50); border-bottom: 2px solid transparent; border-radius: 0; }}
+            QPushButton#fxTab:hover {{ background: transparent; color: #ffffff; }}
+            QPushButton#fxTab:checked {{ color: #ffffff; border-bottom: 2px solid {a}; }}
+            QPushButton#fxMode {{ padding: 5px 12px; }}
+            QPushButton#fxMode:checked {{ background: rgba(132,105,184,0.42); }}
             QScrollBar:vertical {{ background: transparent; width: 7px; }}
             QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.18); border-radius: 2px; min-height: 30px; }}
             QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
@@ -2403,7 +2447,7 @@ class PlayerPage(QWidget):
         p.setOpacity(op)
         # прорезь
         p.setPen(QPen(QColor(210, 202, 226, 44), 1))
-        p.setBrush(QColor(8, 7, 11, 235))
+        p.setBrush(theme.dark(8, 7, 11, 235))
         p.drawRoundedRect(QRectF(sx - 2.5, y0 - 5.0, 5.0, (y1 - y0) + 10.0), 2.5, 2.5)
         # «+» и «−»
         p.setFont(QFont(FONT, 8))
@@ -2510,7 +2554,10 @@ class PlayerPage(QWidget):
     def ring_rect(self):
         cx, cy, size, _, _ = self.params()
         r = size * 0.98
-        return QRect(int(cx - r) - 2, int(cy - r) - 2, int(2 * r) + 6, int(2 * r) + 6)
+        rr = QRect(int(cx - r) - 2, int(cy - r) - 2, int(2 * r) + 6, int(2 * r) + 6)
+        if self.v.tonearm:
+            rr = rr.united(self.v.arm.rect(cx, cy, size).toAlignedRect().adjusted(-3, -3, 3, 3))
+        return rr
 
     def _get(self, key, build):
         pm = self._cache.get(key)
@@ -2754,7 +2801,7 @@ class PlayerPage(QWidget):
         vhs = v.vhs
         hero_on = v.hero.isVisible()
         ui_a = max(0.0, min(1.0, (v.page - 0.30) / 0.70)) if hero_on else 1.0
-        spec_a = vhs.spectrum_alpha() * ui_a
+        spec_a = vhs.spectrum_alpha() * ui_a * (1.0 if v.reactive else 0.0)
         vdx, va = vhs.vinyl_transform()
         if er.intersects(self.ring_rect()) or vhs.is_active():
             if spec_a > 0.01:
@@ -2792,6 +2839,8 @@ class PlayerPage(QWidget):
                     self.draw_cover(p, v.cover, ox + (1 - t) * size * 0.22, cy, bs,
                                     (t if v.prev_cover is not None else 1.0) * va, k)
                     self._cover_rect = QRectF(ox - size / 2, cy - size / 2, size, size)
+                    if v.tonearm and v.vin > 0.01:
+                        v.arm.paint(p, ox, cy, size, va * v.vin, v.accent_light(), bounds=QRectF(self.rect()))
                 else:
                     self._cover_rect = QRectF()
                 if vhs.is_active():
@@ -3087,7 +3136,7 @@ class Card(Appear):
         md = e.mimeData()
         if md.hasFormat(MIME) and self.dpath:
             e.acceptProposedAction()
-            cp = e.dropAction() == Qt.CopyAction or bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+            cp = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)   # без Ctrl — перенос, с Ctrl — копия
             self.dropped.emit(mime_paths(md), cp)
             return
         ext = self._ext_drop_files(md)
@@ -3935,7 +3984,7 @@ class TrackRow(Appear):
         d = QDrag(self)
         d.setMimeData(md)
         d.setPixmap(self.grab().scaledToWidth(min(self.width(), 320), Qt.SmoothTransformation))
-        d.exec(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
+        d.exec(Qt.CopyAction, Qt.CopyAction)     # наружу (Discord, Telegram, Проводник) — только копирование
         self._drag = False
 
     def mouseReleaseEvent(self, e):
@@ -4046,7 +4095,7 @@ class TrackRow(Appear):
         elif self.hov > 0.01:
             p.save()
             p.setOpacity(self.app * self.hov * 0.44)
-            paint_textured_fill(p, row_r, QColor(184, 174, 210), seed=(self.idx % 6) + 17,
+            paint_textured_fill(p, row_r, theme.tint(QColor(184, 174, 210)), seed=(self.idx % 6) + 17,
                                 strength=0.68, fade_right=True)
             p.restore()
 
@@ -4100,7 +4149,7 @@ class ShelfHeader(Appear):
             if md.hasFormat(MIME):
                 e.acceptProposedAction()
                 if e.type() == QEvent.Drop:
-                    cp = e.dropAction() == Qt.CopyAction or bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+                    cp = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
                     self.dropped.emit(mime_paths(md), cp)
                 return True
         return super().eventFilter(o, e)
@@ -4541,6 +4590,16 @@ class SettingsPage(QScrollArea):
         self.chk_scratch_raw.toggled.connect(lambda on: v.set_scratch_raw(not on))
         lay.addWidget(self.chk_scratch_raw)
 
+        self.chk_tonearm = CheckBox(tr('Тонарм на пластинке (Experimental)'))
+        self.chk_tonearm.setChecked(v.tonearm)
+        self.chk_tonearm.toggled.connect(v.set_tonearm)
+        lay.addWidget(self.chk_tonearm)
+
+        self.chk_reactive = CheckBox(tr('Реакция на звук вокруг пластинки'))
+        self.chk_reactive.setChecked(v.reactive)
+        self.chk_reactive.toggled.connect(v.set_reactive)
+        lay.addWidget(self.chk_reactive)
+
         self.chk_auto_vhs = CheckBox(tr('Включать видео сразу кассетой'))
         self.chk_auto_vhs.setChecked(v.auto_vhs)
         self.chk_auto_vhs.toggled.connect(v.set_auto_vhs)
@@ -4595,6 +4654,38 @@ class SettingsPage(QScrollArea):
         row_z.addStretch()
         lay.addLayout(row_z)
 
+        # цвет программы (применяется перезапуском, как язык)
+        row_c = QHBoxLayout()
+        row_c.setSpacing(8)
+        lab_c = QLabel(tr('Цвет программы:'))
+        lab_c.setStyleSheet('color:#cfc9dc; background:transparent;')
+        self.cmb_theme = QComboBox()
+        for n_, t_ in (('Purple', 'Фиолетовый'), ('Pink', 'Розовый'), ('Red', 'Красный'), ('Blue', 'Синий'),
+                       ('Cyan', 'Бирюзовый'), ('Green', 'Зелёный'), ('Yellow', 'Жёлтый'),
+                       ('Orange', 'Оранжевый'), ('Custom', 'Свой цвет')):
+            self.cmb_theme.addItem(tr(t_), n_)
+        self.cmb_theme.activated.connect(self._on_theme)
+        self.b_pick = QPushButton(tr('Указать цвет'))
+        self.b_pick.clicked.connect(self._pick_color)
+        self.ed_hex = QLineEdit()
+        self.ed_hex.setMaxLength(7)
+        self.ed_hex.setFixedWidth(84)
+        self.ed_hex.setPlaceholderText('#8469b8')
+        self.ed_hex.editingFinished.connect(self._hex_done)
+        row_c.addWidget(lab_c)
+        row_c.addWidget(self.cmb_theme)
+        row_c.addWidget(self.b_pick)
+        row_c.addWidget(self.ed_hex)
+        row_c.addStretch()
+        lay.addLayout(row_c)
+        hint_c = QLabel(tr('Приложение перезапустится, чтобы применить цвет'))
+        hint_c.setStyleSheet('color:#968fa6; background:transparent;')
+        lay.addWidget(hint_c)
+        self.chk_black = CheckBox(tr('Полностью чёрная тема (для OLED)'))
+        self.chk_black.setChecked(theme.black())
+        self.chk_black.toggled.connect(lambda on: v.main.change_theme(black=on))
+        lay.addWidget(self.chk_black)
+
         # Звук
         section(tr('Звук'))
         self.chk_analog = CheckBox(tr('Аналоговый звук (винил и шум ленты)'))
@@ -4631,14 +4722,31 @@ class SettingsPage(QScrollArea):
         lay.addLayout(row_l)
 
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.1.3 by Phrq')
+        self.lbl_ver = QLabel('v1.2.0 by Phrq')
         self.lbl_ver.setAlignment(Qt.AlignCenter)
         self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
         lay.addWidget(self.lbl_ver)
         for lbl in self.inner.findChildren(QLabel):
-            apply_soft_text(lbl, QColor(168, 154, 208, 85), 6.0)
+            apply_soft_text(lbl, theme.tint(QColor(168, 154, 208, 85)), 6.0)
         self.restyle()
         self.sync()
+
+    def _on_theme(self, i):
+        self.v.main.change_theme(name=self.cmb_theme.itemData(i))
+
+    def _pick_color(self):
+        from PySide6.QtWidgets import QColorDialog
+        c = QColorDialog.getColor(QColor(theme.state()['custom']), self, tr('Цвет программы:'))
+        if c.isValid():
+            self.v.main.change_theme(name='Custom', custom=c.name())
+
+    def _hex_done(self):
+        t = self.ed_hex.text().strip()
+        if t and not t.startswith('#'):
+            t = '#' + t
+        c = QColor(t)
+        if c.isValid() and len(t) == 7 and c.name() != QColor(theme.state()['custom']).name():
+            self.v.main.change_theme(name='Custom', custom=c.name())
 
     def _on_lang(self, i):
         self.v.main.change_language(self.cmb_lang.itemData(i))
@@ -4664,6 +4772,20 @@ class SettingsPage(QScrollArea):
         m = self.v.main
         self.lbl_dir.setText(f"{tr('Папка: ')}{m.root}" if m.root else tr('Папка не выбрана'))
         self.lbl_zoom.setText(f'{int(round(self.v.shelf_scale * 100))}%')
+        st_ = theme.state()
+        self.cmb_theme.setCurrentIndex(max(0, self.cmb_theme.findData(st_['name'])))
+        self.b_pick.setVisible(st_['name'] == 'Custom')
+        self.ed_hex.setVisible(st_['name'] == 'Custom')
+        if not self.ed_hex.hasFocus():
+            self.ed_hex.setText(QColor(st_['custom']).name())
+        if self.chk_reactive.isChecked() != self.v.reactive:
+            self.chk_reactive.blockSignals(True)
+            self.chk_reactive.setChecked(self.v.reactive)
+            self.chk_reactive.blockSignals(False)
+        if self.chk_tonearm.isChecked() != self.v.tonearm:
+            self.chk_tonearm.blockSignals(True)
+            self.chk_tonearm.setChecked(self.v.tonearm)
+            self.chk_tonearm.blockSignals(False)
         if self.chk_scratch_raw.isChecked() != (not self.v.scratch_raw):
             self.chk_scratch_raw.blockSignals(True)
             self.chk_scratch_raw.setChecked(not self.v.scratch_raw)
@@ -5070,7 +5192,7 @@ class ShortcutsOverlay(QWidget):
         head = QHBoxLayout()
         lbl = QLabel(tr('Горячие клавиши'))
         lbl.setStyleSheet('font-size:17px;font-weight:600;color:#e6e1f0;background:transparent')
-        apply_soft_text(lbl, QColor(180, 162, 224, 110), 7.5)
+        apply_soft_text(lbl, theme.tint(QColor(180, 162, 224, 110)), 7.5)
         b_close = IconButton(v, 'close', tr('Закрыть (Esc)'), 30, self.panel, pad=0.28)
         b_close.clicked.connect(self.close_)
         head.addWidget(lbl)
@@ -5142,7 +5264,7 @@ class ImmersiveView(FsMixin, QWidget):
         self.main, self.lib = main, lib
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
-        self.accent = QColor(DEFAULT_ACCENT)
+        self.accent = theme.base()
         self.acc_from, self.acc_to = QColor(self.accent), QColor(self.accent)
         self.cover, self.prev_cover = main.cover_pix, None
         self.title, self.sub = main.lbl_title.text(), main.lbl_sub.text()
@@ -5170,6 +5292,10 @@ class ImmersiveView(FsMixin, QWidget):
         self.tv_auto = bool(main.st.get('tv_auto', True))
         main.eng.vinyl_brake = self.vinyl
         self.grunge = bool(main.st.get('grunge', True))
+        self.tonearm = bool(main.st.get('tonearm', False))
+        self.reactive = bool(main.st.get('reactive', True))
+        self.arm = Tonearm()
+        self._arm_hold = 0.0
         self.vin = 1.0 if self.vinyl else 0.0
         self.angle = self.spin = 0.0
         self.focus = False
@@ -5456,7 +5582,7 @@ class ImmersiveView(FsMixin, QWidget):
         pl = self.player
         vhs = self.vhs
         spec = self.spec
-        spec_a = vhs.spectrum_alpha()
+        spec_a = vhs.spectrum_alpha() * (1.0 if self.reactive else 0.0)
         vdx, va = vhs.vinyl_transform()
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
@@ -5733,6 +5859,21 @@ class ImmersiveView(FsMixin, QWidget):
 
     def set_vinyl_restart(self, on):
         self.vinyl_restart = bool(on)
+        self.settings.sync()
+
+    def set_reactive(self, on):
+        self.reactive = bool(on)
+        if not self.reactive:                  # обнуляем спектр, чтобы ничего не «зависло» на экране
+            self.spec.v[:] = 0.0
+            self.spec.bass = 0.0
+        self.player.update()
+        self.settings.sync()
+
+    def set_tonearm(self, on):
+        self.tonearm = bool(on)
+        if self.tonearm:                       # при включении игла «приезжает» с края
+            self.arm.ang, self.arm.grow, self._arm_hold = A_OUT, 0.0, 0.0
+        self.player.update()
         self.settings.sync()
 
     def set_scratch_raw(self, on):
@@ -6151,8 +6292,8 @@ class ImmersiveView(FsMixin, QWidget):
             paths = self.tracks_of(item)
         if not paths:
             return
-        if bool(shuffle) != bool(m.shuffle):
-            m.b_shuf.setChecked(bool(shuffle))
+        if shuffle and not m.shuffle:     # False — «не трогать»: shuffle остаётся как есть
+            m.b_shuf.setChecked(True)
             m.toggle_shuffle()
         start = random.choice(paths) if m.shuffle else paths[0]
         m.set_playlist(paths, start)
@@ -6465,6 +6606,15 @@ class ImmersiveView(FsMixin, QWidget):
             sb.b_vol.update()
         self._first_poll = False
 
+    def arm_tick(self, dt, e):
+        """Тонарм: отводится при смене трека / пока нет трека, иначе идёт по канавке вместе с позицией."""
+        now = time.perf_counter()
+        d = e.duration()
+        if e.data is None or self.trans < 1.0:
+            self._arm_hold = now + 0.9
+        hold = now < self._arm_hold or d <= 0      # смена трека: плавно уходит в начало (на край пластинки)
+        return self.arm.step(dt, (e.position() / d) if d > 0 else 0.0, hold)
+
     def _frame(self, dt=0.016):
         m = self.main
         e = m.eng
@@ -6488,7 +6638,7 @@ class ImmersiveView(FsMixin, QWidget):
         stage_vis = player_vis or mini_vis or hero_vis
         vhs_busy = self.vhs.step(dt, stage_vis)
         e.analog_mode = 'vhs' if self.vhs.is_video_mode() else 'vinyl'
-        if player_vis and self.vhs.spectrum_alpha() > 0.01:
+        if player_vis and self.reactive and self.vhs.spectrum_alpha() > 0.01:
             self.spec.update(e.data, int(e.pos) - self._latency, e.sr, audible, dt)
         if stage_vis:
             if e.scratching:
@@ -6500,6 +6650,9 @@ class ImmersiveView(FsMixin, QWidget):
             else:
                 self.spin += ((140.0 * e.spd if (playing and self.vinyl) else 0.0) - self.spin) * (1.0 - math.exp(-dt * 2.5))
                 self.angle = (self.angle + self.spin * dt) % 360
+        arm_busy = False
+        if self.tonearm and stage_vis:
+            arm_busy = self.arm_tick(dt, e)
         now = time.perf_counter()
         pos = QCursor.pos()
         active_win = self.isActiveWindow()
@@ -6542,7 +6695,7 @@ class ImmersiveView(FsMixin, QWidget):
             tb.t_tot.setText(self.lib.fmt(tot_s))
         scrolling = self.shelf.isVisible() and self.shelf.step_scroll(dt)
         spin_act = abs(self.spin) > 0.5 or (self.vinyl and audible)
-        pl_act = player_vis and (audible or float(self.spec.v.max()) > 0.01 or abs(self.spin) > 0.5)
+        pl_act = player_vis and (audible or arm_busy or float(self.spec.v.max()) > 0.01 or abs(self.spin) > 0.5)
         mini_act = mini_vis and (spin_act or vhs_busy)
         if hero_vis:
             self.hero.update()

@@ -1,5 +1,4 @@
 # PhMP3 — плеер для папочной библиотеки
-# PhMP3-patch-v1
 # pip install PySide6 numpy scipy miniaudio sounddevice mutagen
 import sys, os, re, json, random, threading, bisect, base64, time, subprocess
 
@@ -22,6 +21,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QFileDialog, QMenu, QStyle, QDialog, QMessageBox, QFrame, QSizePolicy, QStackedWidget, QFontDialog)
 
 from icons import make_icon
+from dsp import Compressor, norm_gain, simple_params
+from smtc import Smtc, set_app_id
+import theme
 import i18n
 from i18n import tr
 import ui_immersive
@@ -125,6 +127,9 @@ class Engine:
         self.tap = None
         self.volume = 0.8
         self.eq_on = False
+        self.comp = Compressor()
+        self.norm_on = False
+        self.norm_gain = 1.0
         self.gains = [0.0] * 10
         self.analog_fx = bool(analog_fx)
         self.analog_mode = 'vinyl'  # 'vinyl' | 'vhs'
@@ -338,9 +343,15 @@ class Engine:
                                     self.ended = True
                                 self.rate = 0.0
 
+            if has_audio and self.norm_on:
+                buf *= self.norm_gain
+
             if has_audio and self.eq_on:
                 buf, self.zi = sosfilt(self.sos, buf, axis=0, zi=self.zi)
                 buf *= self.pre
+
+            if has_audio and self.comp.on:
+                buf = self.comp.process(buf, self.sr)
 
             if has_audio and self.analog_fx:
                 w = self._rng.standard_normal((frames, 2))
@@ -402,6 +413,7 @@ class Engine:
             self.rate = 0.0
             self.scratching = False
             self.scratch_pos = 0.0
+            self.comp.reset()
             self.zi = np.zeros((10, 2, 2))
             self.playing = False
             self.ended = False
@@ -414,6 +426,7 @@ class Engine:
             if self.data is not None:
                 self.pos = float(max(0, min(int(sec * self.sr), len(self.data))))
                 self.ended = False
+                self.comp.reset()
                 self.zi = np.zeros((10, 2, 2))
                 if not self.playing:
                     self.rate = 0.0
@@ -437,12 +450,29 @@ class Engine:
 class Loader(QObject):
     done = Signal(int, object, str)
     thumb = Signal(int, object)
+    measure = False   # считать громкость трека (нормализация)
+    gains = {}        # token -> множитель
+    gcache = {}       # (путь, mtime, sr) -> множитель
+
+    def _gain(self, token, path, arr, sr):
+        if not self.measure:
+            return
+        try:
+            key = (path, os.path.getmtime(path), sr)
+            g = self.gcache.get(key)
+            if g is None:
+                g = norm_gain(arr, sr)
+                self.gcache[key] = g
+            self.gains[token] = g
+        except Exception:
+            pass
 
     def load(self, token, path, sr, want_thumb=False):
         def work():
             try:
                 if is_video(path):
                     arr = decode_video_audio(path, sr)
+                    self._gain(token, path, arr, sr)
                     self.done.emit(token, arr, '')
                     if want_thumb:
                         img = video_thumb_image(path)
@@ -454,6 +484,7 @@ class Loader(QObject):
                     dec = miniaudio.decode(raw, output_format=miniaudio.SampleFormat.SIGNED16,
                                            nchannels=2, sample_rate=sr)
                     arr = np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
+                    self._gain(token, path, arr, sr)
                     self.done.emit(token, arr, '')
             except ImportError:
                 self.done.emit(token, None, tr('Для видео нужен пакет PyAV (pip install av)'))
@@ -763,6 +794,8 @@ class LyricsPanel(QWidget):
 
 # ---------------------------------------------------------------- главное окно
 class Main(QMainWindow):
+    smtc_cmd = Signal(str)   # кнопки из панели громкости Windows (приходят из другого потока)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('PhMP3')
@@ -798,6 +831,14 @@ class Main(QMainWindow):
         self.cover_pix, self.float_dlg, self.mini = None, None, False
         self.dragging, self.marked, self.keys = False, False, {}
         self.lib_rev = 0
+        cc = self.st.get('comp', {})
+        self.comp_cfg = dict(on=False, mode='simple', strength=50, thr=-24, ratio=4.0,
+                             attack=10, release=150, makeup=8, norm=False)
+        if isinstance(cc, dict):
+            for k_, v_ in cc.items():
+                if k_ in self.comp_cfg:
+                    self.comp_cfg[k_] = v_
+        self.apply_comp()
         self._fails = 0
         self._audio_try = 0.0
         self._restart = False
@@ -814,6 +855,8 @@ class Main(QMainWindow):
         self.ico_trk = self.style().standardIcon(QStyle.SP_MediaPlay)
         self.build_ui()
         self.eng.volume = (self.vol.value() / 100) ** 2
+        self.smtc_cmd.connect(self._smtc_do)
+        self.smtc = Smtc(self.smtc_cmd.emit)
         self.lyrics.set_size(self.st.get('fsize', 15))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -832,6 +875,60 @@ class Main(QMainWindow):
                 tr('Папка с музыкой не найдена: ') + r, 8000))
         if self.eng.audio_error:
             QTimer.singleShot(900, self.audio_warning)
+
+    # ---------- компрессор, нормализация, Windows-плеер
+    def apply_comp(self):
+        c, k = self.comp_cfg, self.eng.comp
+        if c.get('mode') == 'adv':
+            thr, ratio, att, rel, mk = (float(c['thr']), float(c['ratio']), float(c['attack']),
+                                        float(c['release']), float(c['makeup']))
+        else:
+            thr, ratio, att, rel, mk = simple_params(float(c['strength']) / 100.0)
+        k.thr, k.ratio, k.attack, k.release, k.makeup = thr, ratio, att, rel, mk
+        k.on = bool(c.get('on'))
+        if not k.on:
+            k.reset()
+        self.eng.norm_on = bool(c.get('norm'))
+        self.loader.measure = self.eng.norm_on
+        if (self.eng.norm_on and self.eng.data is not None
+                and getattr(self, '_gain_tok', None) != self.token
+                and getattr(self, '_gain_busy', None) != self.token):
+            tok, data, sr = self.token, self.eng.data, self.eng.sr
+            self._gain_busy = tok
+
+            def work():
+                g = norm_gain(data, sr)
+                if tok == self.token:
+                    self.eng.norm_gain = g
+                    self._gain_tok = tok
+            threading.Thread(target=work, daemon=True).start()
+
+    def _smtc_do(self, name):
+        now = time.monotonic()
+        if now - self._media_ts.get('play' if name in ('play', 'pause') else name, 0.0) < 0.6:
+            return
+        self._media_ts['play' if name in ('play', 'pause') else name] = now
+        if name == 'play' and not self.eng.playing:
+            self.toggle_play()
+        elif name == 'pause' and self.eng.playing:
+            self.toggle_play()
+        elif name == 'next':
+            self.next_track()
+        elif name == 'prev':
+            self.prev_track()
+        elif name == 'stop':
+            self.stop_track()
+
+    def smtc_track(self, title, artist, album):
+        s = getattr(self, 'smtc', None)
+        if s is not None:
+            s.set_track(title, artist, album, self.cover_pix)
+
+    def smtc_state(self):
+        s = getattr(self, 'smtc', None)
+        if s is not None:
+            s.set_state(self.eng.playing, self.cur is not None and self.eng.data is not None,
+                        self.eng.position(), self.eng.duration())
 
     def _init_font(self):
         self.apply_default_font(notify=False)
@@ -864,7 +961,7 @@ class Main(QMainWindow):
                  shelf_scale=self.imm.shelf_scale,
                  album_order=self.album_order,
                  hidden_albums=sorted(self.hidden_albums), scratch_raw=self.imm.scratch_raw,
-                 linked_albums=self.linked_albums,
+                 linked_albums=self.linked_albums, comp=self.comp_cfg, tonearm=self.imm.tonearm, reactive=self.imm.reactive, theme=theme.state(),
                  win_pos=self._capture_win_pos())
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -877,6 +974,8 @@ class Main(QMainWindow):
 
     def closeEvent(self, e):
         self.save_state()
+        if getattr(self, 'smtc', None) is not None:
+            self.smtc.close()
         QApplication.instance().removeEventFilter(self)
         if self.float_dlg:
             self.float_dlg.close()
@@ -1302,6 +1401,7 @@ class Main(QMainWindow):
 
     def remap_paths(self, fn):
         """Подменяет пути (после переноса / переименования) в избранном, плейлисте, очереди и истории."""
+        self.lcache.clear()
         self.favs = {fn(p) for p in self.favs}
         self.heard = {fn(p) for p in self.heard}
         if self.plays:
@@ -1535,6 +1635,9 @@ class Main(QMainWindow):
                 QTimer.singleShot(400, lambda: self.next_track(auto=True))
             return
         self._fails = 0
+        g = self.loader.gains.pop(token, None)
+        self.eng.norm_gain = g if g is not None else 1.0
+        self._gain_tok = token if g is not None else None
         self.eng.set_data(arr)
         if is_video(self.cur) and hasattr(self, 'imm') and self.imm.vhs.hold_audio():
             self.imm.vhs.on_audio_ready(autoplay=self.pending[1])
@@ -1610,6 +1713,7 @@ class Main(QMainWindow):
         self.lyrics.set_text(self.lyrics_text(p))
         self.upd_fav()
         self.setWindowTitle(f'{title} — PhMP3')
+        self.smtc_track(title, artist, album)
         it = self.items.get(p)
         if it:
             self.tree.setCurrentItem(it)
@@ -1634,6 +1738,7 @@ class Main(QMainWindow):
 
     def upd_play(self):
         self.b_play.setIcon(make_icon('pause' if self.eng.playing else 'play', '#08070b'))
+        self.smtc_state()
 
     def next_track(self, auto=False):
         if self.queue:
@@ -1648,7 +1753,7 @@ class Main(QMainWindow):
             return
         if self.opos + 1 < len(self.order):
             self.opos += 1
-        elif self.repeat == 2:
+        elif self.repeat == 2 or self.shuffle:      # при shuffle — бесконечно, новый случайный круг
             if self.shuffle and len(self.order) > 1:
                 last = self.order[self.opos]
                 random.shuffle(self.order)
@@ -2057,6 +2162,13 @@ class Main(QMainWindow):
                                'плеер будет пробовать снова.') + '\n\n' + self.eng.audio_error)
 
     # ---------- язык
+    def change_theme(self, name=None, custom=None, black=None):
+        """Цвет программы / full black применяются перезапуском (как язык)."""
+        if not theme.set_state(name, custom, black):
+            return
+        self._restart = True
+        self.close()
+
     def change_language(self, code):
         if code not in ('en', 'ru') or code == i18n.LANG:
             return
@@ -2187,6 +2299,7 @@ if __name__ == '__main__':
     except Exception:
         pass
     open_args = [os.path.abspath(a) for a in sys.argv[1:] if os.path.exists(a)]
+    set_app_id()
     app = QApplication(sys.argv)
     if forward_to_running(open_args):
         sys.exit(0)

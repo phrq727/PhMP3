@@ -1,4 +1,4 @@
-# icons.py — минималистичные векторные иконки PhPlayer (рисуются кодом, без эмодзи и картинок)
+# icons.py — минималистичные векторные иконки (рисуются кодом, без эмодзи и картинок)
 import math
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import QPainter, QPixmap, QColor, QPen, QPainterPath, QIcon
