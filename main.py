@@ -3,6 +3,11 @@
 import sys, os, re, json, random, threading, bisect, base64, time, subprocess
 
 import numpy as np
+import numpy.random.bit_generator  # noqa: F401
+import numpy.random._mt19937  # noqa: F401
+import numpy.random._pcg64  # noqa: F401
+import numpy.random._philox  # noqa: F401
+import numpy.random._sfc64  # noqa: F401
 import sounddevice as sd
 import miniaudio
 import mutagen
@@ -118,11 +123,13 @@ class Engine:
         self.rate = 0.0
         self.speed = 1.0  # множитель скорости с фейдера: 0…2, 1.0 = норма
         self.spd = 1.0  # сглаженное значение speed (внутреннее)
+        self.hit_start = False  # реверс дошёл до начала трека
         self.vinyl_brake = False
         self.brake_down = 2.5
         self.brake_up = 12.0
         self.scratching = False
         self.scratch_raw = False  # без сглаживания и лимита скорости
+        self.scratch_cap = 2.4    # потолок скорости скретча (при удержании стрелок временно выше)
         self.scratch_pos = 0.0
         self.tap = None
         self.volume = 0.8
@@ -258,7 +265,8 @@ class Engine:
                     else:
                         tau = 0.14 * self.sr
                         diff = self.scratch_pos - self.pos
-                        target_rate = 2.4 * np.tanh((diff / tau) / 2.4)
+                        cap = self.scratch_cap
+                        target_rate = cap * np.tanh((diff / tau) / cap)
                         next_rate = self.rate + (target_rate - self.rate) * 0.65
                         if abs(next_rate) < 0.002 and abs(target_rate) < 0.002:
                             next_rate = 0.0
@@ -320,8 +328,8 @@ class Engine:
                                 rates = rates * (np.linspace(spd0, spd1, frames) if spd0 != spd1 else spd1)
                             offsets = np.cumsum(rates) - rates
                             positions = self.pos + offsets
-                            valid = positions < (total - 1)
-                            n = int(np.count_nonzero(valid))
+                            bad = (positions < 0.0) | (positions >= (total - 1))
+                            n = int(np.argmax(bad)) if bad.any() else frames
 
                             if n > 0:
                                 pos_v = positions[:n]
@@ -330,17 +338,24 @@ class Engine:
                                 s0 = d[idx].astype(np.float64)
                                 s1 = d[idx + 1].astype(np.float64)
                                 samples = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0)
-                                if target == 0.0 or spd0 < 0.12 or spd1 < 0.12:
-                                    samples *= np.clip(rates[:n] / 0.12, 0.0, 1.0)[:, None]
+                                if target == 0.0 or abs(spd0) < 0.12 or abs(spd1) < 0.12:
+                                    samples *= np.clip(np.abs(rates[:n]) / 0.12, 0.0, 1.0)[:, None]
                                 buf[:n] = samples
 
-                            self.pos = self.pos + float(np.sum(rates)) if n == frames else float(total)
+                            at_start = n < frames and positions[n] < 0.0   # реверс упёрся в начало
+                            if n == frames:
+                                self.pos = self.pos + float(np.sum(rates))
+                            else:
+                                self.pos = 0.0 if at_start else float(total)
                             self.rate = next_rate
 
                             if n < frames:
                                 if self.playing:
                                     self.playing = False
-                                    self.ended = True
+                                    if at_start:
+                                        self.hit_start = True
+                                    else:
+                                        self.ended = True
                                 self.rate = 0.0
 
             if has_audio and self.norm_on:
@@ -417,6 +432,7 @@ class Engine:
             self.zi = np.zeros((10, 2, 2))
             self.playing = False
             self.ended = False
+            self.hit_start = False
 
     def clear(self):
         self.set_data(None)
@@ -961,7 +977,7 @@ class Main(QMainWindow):
                  shelf_scale=self.imm.shelf_scale,
                  album_order=self.album_order,
                  hidden_albums=sorted(self.hidden_albums), scratch_raw=self.imm.scratch_raw,
-                 linked_albums=self.linked_albums, comp=self.comp_cfg, tonearm=self.imm.tonearm, reactive=self.imm.reactive, theme=theme.state(),
+                 linked_albums=self.linked_albums, comp=self.comp_cfg, tonearm=self.imm.tonearm, reactive=self.imm.reactive, rev_fader=self.imm.rev_fader, theme=theme.state(),
                  win_pos=self._capture_win_pos())
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -973,22 +989,24 @@ class Main(QMainWindow):
             pass
 
     def closeEvent(self, e):
+        if hasattr(self, 'imm'):
+            self.imm.vhs.close()
+        try:
+            if self.eng.stream is not None:
+                self.eng.stream.stop()
+                self.eng.stream.close()
+        except Exception:
+            pass
         self.save_state()
         if getattr(self, 'smtc', None) is not None:
             self.smtc.close()
         QApplication.instance().removeEventFilter(self)
         if self.float_dlg:
             self.float_dlg.close()
-        try:
-            if self.eng.stream is not None:
-                self.eng.stream.stop()
-        except Exception:
-            pass
-        if hasattr(self, 'imm'):
-            self.imm.vhs.close()
         srv = getattr(self, 'single', None)
         if srv is not None:
             srv.close()
+            QLocalServer.removeServer(SINGLE_NAME)
         e.accept()
 
     # ---------- интерфейс
@@ -1639,6 +1657,8 @@ class Main(QMainWindow):
         self.eng.norm_gain = g if g is not None else 1.0
         self._gain_tok = token if g is not None else None
         self.eng.set_data(arr)
+        if self.pending[0] < 0:        # реверс из предыдущего трека: начинаем с конца
+            self.eng.seek(max(0.0, self.eng.duration() - 0.05))
         if is_video(self.cur) and hasattr(self, 'imm') and self.imm.vhs.hold_audio():
             self.imm.vhs.on_audio_ready(autoplay=self.pending[1])
             self.upd_play()
@@ -1731,7 +1751,9 @@ class Main(QMainWindow):
     def toggle_play(self):
         if self.eng.data is None:
             return
-        if self.eng.ended or self.eng.pos >= len(self.eng.data):
+        if self.eng.speed < 0 and not self.eng.playing and self.eng.position() < 0.05:
+            self.eng.seek(max(0.0, self.eng.duration() - 0.05))   # реверс с самого начала — прыгаем в конец
+        elif self.eng.ended or self.eng.pos >= len(self.eng.data):
             self.eng.seek(0)
         self.eng.playing = not self.eng.playing
         self.upd_play()
@@ -1767,6 +1789,15 @@ class Main(QMainWindow):
                 self.upd_play()
             return
         self.play_path(self.playlist[self.order[self.opos]])
+
+    def prev_from_end(self):
+        """Реверс дошёл до начала трека: включаем предыдущий с конца (фейдер остаётся в реверсе)."""
+        if not self.history:
+            self.eng.seek(0)
+            self.upd_play()
+            return
+        p = self.history.pop()
+        self.play_path(p, push=False, from_pos=-1.0)
 
     def prev_track(self):
         if self.eng.position() > 3 or not self.history:
@@ -1847,6 +1878,9 @@ class Main(QMainWindow):
                 ok = self.eng.open_stream()
                 self.statusBar().showMessage(
                     tr('Звуковое устройство восстановлено') if ok else tr('Нет доступа к звуковому устройству'), 3000)
+        if self.eng.hit_start:
+            self.eng.hit_start = False
+            self.prev_from_end()
         if self.eng.ended:
             self.eng.ended = False
             if not self.marked:
@@ -2313,8 +2347,14 @@ if __name__ == '__main__':
     code = app.exec()
     if w._restart:
         try:
+            time.sleep(0.35)
             cmd = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, sys.argv[0]]
-            subprocess.Popen(cmd)
+            env = dict(os.environ)
+            if getattr(sys, 'frozen', False):
+                env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'   # новый процесс распакуется в свою папку, а не возьмёт чужую
+                for k in [k for k in env if k.startswith('_MEI') or k.startswith('_PYI')]:
+                    env.pop(k, None)
+            subprocess.Popen(cmd, env=env)
         except Exception:
             pass
     sys.exit(code)

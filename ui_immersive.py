@@ -23,6 +23,7 @@ from fs_ui import FsMixin, MIME, MIME_ALBUM, mime_paths
 from video_vhs import VhsStage, is_video, video_thumb_image
 from fx_ui import CompPage
 from tonearm import Tonearm, A_OUT
+from keyscrub import KeyScrub
 import theme
 
 FONT = 'Segoe UI'
@@ -31,6 +32,26 @@ FAV_DIR = '__favs__'
 TOP_DIR = '__top__'
 TOP_MIN_PLAYS = 10   # сколько прослушиваний нужно, чтобы трек попал в «Популярное»
 PITCH_SNAP = 2.5  # «магнит» фейдера скорости к нулю, в процентах
+PITCH_SNAP2 = 5.0  # то же для фейдера «в две стороны» (шкала -200…200): магнит к 0 и ±100
+SNAP_T = 0.0125   # радиус магнита фейдера «в две стороны», в долях длины полоски
+
+_RV = [200.0, 150.0, 100.0, 50.0, 0.0, -50.0, -100.0, -150.0, -200.0]   # значения рисок сверху вниз
+
+
+def _rev_fracs():
+    """Где лежат риски по высоте полоски (0 — верх, 1 — низ): +100 строго по центру, промежутки сужаются вниз."""
+    g = [0.7374 ** i for i in range(8)]
+    top, bot = sum(g[:2]), sum(g[2:])
+    g = [x / top * 0.5 for x in g[:2]] + [x / bot * 0.5 for x in g[2:]]
+    t, out = 0.0, [0.0]
+    for x in g:
+        t += x
+        out.append(t)
+    out[-1] = 1.0
+    return out
+
+
+_RT = _rev_fracs()
 
 BG_MAIN = QColor('#000000' if theme.black() else '#08070b')
 BG_SIDE = QColor('#000000' if theme.black() else '#0a090e')
@@ -2238,7 +2259,8 @@ class PlayerPage(QWidget):
         self._edge_hov = 0.0  # подсветка кнопки у края
         self._edge_on = False
         self.setMouseTracking(True)
-        self._pitch = round((float(getattr(v.main.eng, 'speed', 1.0)) - 1.0) * 100.0, 1)
+        sp = float(getattr(v.main.eng, 'speed', 1.0))
+        self._pitch = round(sp * 100.0 if v.rev_fader else (sp - 1.0) * 100.0, 1)
         self._mq_s = None      # какое название сейчас ездит (бегущая строка)
         self._mq_t0 = 0.0      # когда началась прокрутка
         self._mq_on = False    # название не влезло и ездит -> нужны кадры
@@ -2329,16 +2351,30 @@ class PlayerPage(QWidget):
         r = self.fader_rect()
         return r, r.left() + 17.0, r.top() + 14.0, r.bottom() - 14.0
 
+    def _pmax(self):
+        return 200.0 if self.v.rev_fader else 100.0   # край шкалы
+
     def _pitch_to_y(self, val):
         r, sx, y0, y1 = self._fader_track()
-        return y0 + (100.0 - val) / 200.0 * (y1 - y0)
+        if self.v.rev_fader:                 # шкала неравномерная: плюс растянут, минус сжат
+            t = float(np.interp(val, _RV[::-1], _RT[::-1]))
+        else:
+            t = (100.0 - val) / 200.0
+        return y0 + t * (y1 - y0)
 
     def _y_to_pitch(self, y):
         r, sx, y0, y1 = self._fader_track()
-        val = 100.0 - (y - y0) / max(1.0, y1 - y0) * 200.0
-        val = max(-100.0, min(100.0, val))
-        if abs(val) < PITCH_SNAP:  # ползунок «цепляется» только за ноль
-            val = 0.0
+        t = max(0.0, min(1.0, (y - y0) / max(1.0, y1 - y0)))
+        if self.v.rev_fader:
+            val = float(np.interp(t, _RT, _RV))
+            for pt in (-100.0, 0.0, 100.0):  # магнит: 0 и ±100 (радиус в долях полоски)
+                if abs(t - float(np.interp(pt, _RV[::-1], _RT[::-1]))) < SNAP_T:
+                    val = pt
+                    break
+        else:
+            val = 100.0 - t * 200.0
+            if abs(val) < PITCH_SNAP:        # ползунок «цепляется» только за ноль
+                val = 0.0
         return round(val, 1)
 
     def _cap_rect(self):
@@ -2414,17 +2450,28 @@ class PlayerPage(QWidget):
         return True
 
     def set_pitch(self, val):
-        self._pitch = max(-100.0, min(100.0, float(val)))
-        self.v.main.eng.speed = 1.0 + self._pitch / 100.0
+        m = self._pmax()
+        self._pitch = max(-m, min(m, float(val)))
+        self.v.main.eng.speed = self._pitch / 100.0 if self.v.rev_fader else 1.0 + self._pitch / 100.0
         self._fader_update()
 
     def reset_pitch(self):
         a = self.__dict__.get('_anims', {}).get('pitch')
         if a is not None:
             a.dead = True
-        if self._pitch == 0.0:
+        home = 100.0 if self.v.rev_fader else 0.0      # обычная скорость
+        if self._pitch == home:
             return
-        animate(self, 'pitch', self._pitch, 0.0, 260, QEasingCurve.OutCubic, on_value=self.set_pitch)
+        animate(self, 'pitch', self._pitch, home, 260, QEasingCurve.OutCubic, on_value=self.set_pitch)
+
+    def apply_fader_mode(self):
+        """Переключили режим фейдера: сбрасываем на обычную скорость."""
+        a = self.__dict__.get('_anims', {}).get('pitch')
+        if a is not None:
+            a.dead = True
+        self._pitch = 100.0 if self.v.rev_fader else 0.0
+        self.v.main.eng.speed = 1.0
+        self._fader_update()
 
     def _paint_fader(self, p):
         v = self.v
@@ -2456,18 +2503,20 @@ class PlayerPage(QWidget):
         p.drawText(QRectF(sx - 10, y1 + 8, 20, 14), Qt.AlignCenter, '\u2212')
         # риски: -100 -75 -50 -25 0 25 50 75 100
         tf = QFont(FONT, 6)
+        k = 2 if self.v.rev_fader else 1       # в режиме «в две стороны» подписи вдвое больше
+        zv = 50 if k == 2 else 0      # какая риска «главная» (в новом режиме это +100 — обычная скорость)
         for val in (-100, -75, -50, -25, 0, 25, 50, 75, 100):
-            y = self._pitch_to_y(val)
+            y = self._pitch_to_y(val * k)
             major = val % 50 == 0
-            ln = 11.0 if val == 0 else (8.0 if major else 5.0)
-            col = acc if val == 0 else QColor(200, 194, 218, 160 if major else 95)
-            p.setPen(QPen(col, 1.4 if val == 0 else 1.0))
+            ln = 11.0 if val == zv else (8.0 if major else 5.0)
+            col = acc if val == zv else QColor(200, 194, 218, 160 if major else 95)
+            p.setPen(QPen(col, 1.4 if val == zv else 1.0))
             p.drawLine(QPointF(sx - 6.0 - ln, y), QPointF(sx - 6.0, y))
             p.drawLine(QPointF(sx + 6.0, y), QPointF(sx + 6.0 + ln, y))
             if major:
                 p.setFont(tf)
-                p.setPen(acc if val == 0 else COL_SUB)
-                p.drawText(QRectF(sx + 20.0, y - 6.0, 20.0, 12.0), Qt.AlignLeft | Qt.AlignVCenter, str(abs(val)))
+                p.setPen(acc if val == zv else COL_SUB)
+                p.drawText(QRectF(sx + 20.0, y - 6.0, 20.0, 12.0), Qt.AlignLeft | Qt.AlignVCenter, str(abs(val) * k))
         # ползунок: потёртая заливка акцентом, как у кнопок программы
         cap = self._cap_rect()
         p.setPen(Qt.NoPen)
@@ -4595,6 +4644,11 @@ class SettingsPage(QScrollArea):
         self.chk_tonearm.toggled.connect(v.set_tonearm)
         lay.addWidget(self.chk_tonearm)
 
+        self.chk_rev = CheckBox(tr('Фейдер скорости в две стороны'))
+        self.chk_rev.setChecked(v.rev_fader)
+        self.chk_rev.toggled.connect(v.set_rev_fader)
+        lay.addWidget(self.chk_rev)
+
         self.chk_reactive = CheckBox(tr('Реакция на звук вокруг пластинки'))
         self.chk_reactive.setChecked(v.reactive)
         self.chk_reactive.toggled.connect(v.set_reactive)
@@ -4722,7 +4776,7 @@ class SettingsPage(QScrollArea):
         lay.addLayout(row_l)
 
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.2.0 by Phrq')
+        self.lbl_ver = QLabel('v1.2.1 by Phrq')
         self.lbl_ver.setAlignment(Qt.AlignCenter)
         self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
         lay.addWidget(self.lbl_ver)
@@ -4786,6 +4840,10 @@ class SettingsPage(QScrollArea):
             self.chk_tonearm.blockSignals(True)
             self.chk_tonearm.setChecked(self.v.tonearm)
             self.chk_tonearm.blockSignals(False)
+        if self.chk_rev.isChecked() != self.v.rev_fader:
+            self.chk_rev.blockSignals(True)
+            self.chk_rev.setChecked(self.v.rev_fader)
+            self.chk_rev.blockSignals(False)
         if self.chk_scratch_raw.isChecked() != (not self.v.scratch_raw):
             self.chk_scratch_raw.blockSignals(True)
             self.chk_scratch_raw.setChecked(not self.v.scratch_raw)
@@ -5294,6 +5352,8 @@ class ImmersiveView(FsMixin, QWidget):
         self.grunge = bool(main.st.get('grunge', True))
         self.tonearm = bool(main.st.get('tonearm', False))
         self.reactive = bool(main.st.get('reactive', True))
+        self.rev_fader = bool(main.st.get('rev_fader', False))
+        self.kscrub = KeyScrub(self)
         self.arm = Tonearm()
         self._arm_hold = 0.0
         self.vin = 1.0 if self.vinyl else 0.0
@@ -5874,6 +5934,11 @@ class ImmersiveView(FsMixin, QWidget):
         if self.tonearm:                       # при включении игла «приезжает» с края
             self.arm.ang, self.arm.grow, self._arm_hold = A_OUT, 0.0, 0.0
         self.player.update()
+        self.settings.sync()
+
+    def set_rev_fader(self, on):
+        self.rev_fader = bool(on)
+        self.player.apply_fader_mode()
         self.settings.sync()
 
     def set_scratch_raw(self, on):
@@ -6618,6 +6683,7 @@ class ImmersiveView(FsMixin, QWidget):
     def _frame(self, dt=0.016):
         m = self.main
         e = m.eng
+        self.kscrub.tick(dt)
         self._acc_poll += dt
         if self._acc_poll >= 0.05:
             self._acc_poll = 0.0

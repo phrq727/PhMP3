@@ -19,7 +19,7 @@ LANG = _read_lang()
 
 HELP_RU = (
     'Пробел — играть / пауза\nCtrl+← / Ctrl+→ — предыдущий / следующий\n'
-    'Shift+← / Shift+→ — перемотка ±5 с\nCtrl+↑ / Ctrl+↓ — громкость\n'
+    'Shift+← / Shift+→ — перемотка ±5 с\n← / → (удерживать) — перемотка со скретчем\nCtrl+↑ / Ctrl+↓ — громкость\n'
     'Ctrl+S — перемешать\nCtrl+R — повтор (выкл / трек / альбом)\n'
     'Ctrl+L — в избранное\nCtrl+M — мини-режим\nCtrl+F — поиск\nCtrl+O — выбрать папку\n'
     'F5 — обновить папку\nCtrl++ / Ctrl+- / Ctrl+0 — масштаб папок\n'
@@ -91,6 +91,7 @@ EN = {
     'Нормализовать громкость между треками': 'Normalize loudness between tracks',
     'Выравнивание громкости работает между треками и не зависит от компрессора': 'Normalization levels tracks against each other and works independently of the compressor',
     'Тонарм на пластинке (Experimental)': 'Tonearm on the record (Experimental)',
+    'Фейдер скорости в две стороны': 'Two-way speed fader',
     'Поиск (Ctrl+F)': 'Search (Ctrl+F)',
     'Обновить папку (F5)': 'Refresh folder (F5)',
     'Выключить / включить звук': 'Mute / unmute',
@@ -341,7 +342,7 @@ EN = {
     
     HELP_RU: (
         'Space — play / pause\nCtrl+← / Ctrl+→ — previous / next\n'
-        'Shift+← / Shift+→ — seek ±5 s\nCtrl+↑ / Ctrl+↓ — volume\n'
+        'Shift+← / Shift+→ — seek ±5 s\n← / → (hold) — scrub with scratch effect\nCtrl+↑ / Ctrl+↓ — volume\n'
         'Ctrl+S — shuffle\nCtrl+R — repeat (off / track / album)\n'
         'Ctrl+L — favorite\nCtrl+M — mini mode\nCtrl+F — search\nCtrl+O — choose folder\n'
         'F5 — refresh folder\nCtrl++ / Ctrl+- / Ctrl+0 — folder size\n'

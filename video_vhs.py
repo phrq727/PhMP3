@@ -920,7 +920,7 @@ class VhsStage:
                     pos = 0.0 if self._restart_pos else max(0.0, eng.position())
                 else:
                     pos = max(0.0, eng.position() - lat)
-                self.dec.sync(pos, scrubbing=False)
+                self.dec.sync(pos, scrubbing=eng.spd < -0.05)
             img, seq, aspect = self.dec.get_frame()
             self._aspect = aspect
             if seq != self._frame_seq:
