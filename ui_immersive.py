@@ -25,6 +25,7 @@ from fx_ui import CompPage
 from tonearm import Tonearm, A_OUT
 from keyscrub import KeyScrub
 import theme
+import updater
 
 FONT = 'Segoe UI'
 DEFAULT_ACCENT = '#8469b8'
@@ -1591,8 +1592,8 @@ class Sidebar(QWidget):
         p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
         # уведомления (Folder refreshed и т.д.) прямо над кнопками поиск / F5 / текст
         if self._note and self._note_a > 0.01:
-            top = max(368, self.height() - 156)
-            bot = self.height() - 100
+            top = max(368, self.height() - 178)
+            bot = self.height() - 122
             if bot > top + 10:
                 p.save()
                 p.setOpacity(self._note_a)
@@ -1605,7 +1606,11 @@ class Sidebar(QWidget):
         # слабая линия над нижними утилитами
         p.setPen(QPen(QColor(220, 214, 236, 16), 1))
         p.drawLine(14, self.height() - 92, self.width() - 14, self.height() - 92)
-
+        # версия — над рядом кнопок
+        p.setFont(QFont(FONT, 8))
+        p.setPen(QColor(111, 104, 130))
+        p.drawText(QRectF(14, self.height() - 116, self.width() - 28, 16),
+                   Qt.AlignHCenter | Qt.AlignVCenter, updater.version_label())
 
 # ---------------------------------------------------------------- компактная верхняя навигация (мини-режим)
 class CompactNav(QWidget):
@@ -4775,11 +4780,25 @@ class SettingsPage(QScrollArea):
         row_l.addStretch()
         lay.addLayout(row_l)
 
+        # Обновления
+        section(tr('Обновления'))
+        self.lbl_upd = QLabel('')
+        self.lbl_upd.setWordWrap(True)
+        self.lbl_upd.setStyleSheet('color:#968fa6; background:transparent;')
+        lay.addWidget(self.lbl_upd)
+        row_upd = QHBoxLayout()
+        row_upd.setSpacing(8)
+        self.btn_upd = QPushButton(tr('Проверить обновления'))
+        self.btn_upd.clicked.connect(lambda: updater.start_check(v.main, manual=True))
+        row_upd.addWidget(self.btn_upd)
+        row_upd.addStretch()
+        lay.addLayout(row_upd)
+        self.chk_upd = CheckBox(tr('Проверять обновления при запуске'))
+        self.chk_upd.setChecked(v.main.upd_check)
+        self.chk_upd.toggled.connect(lambda on: setattr(v.main, 'upd_check', bool(on)))
+        lay.addWidget(self.chk_upd)
+
         lay.addStretch(1)
-        self.lbl_ver = QLabel('v1.2.1 by Phrq')
-        self.lbl_ver.setAlignment(Qt.AlignCenter)
-        self.lbl_ver.setStyleSheet('color:#6f6882; background:transparent; font-size:11px;')
-        lay.addWidget(self.lbl_ver)
         for lbl in self.inner.findChildren(QLabel):
             apply_soft_text(lbl, theme.tint(QColor(168, 154, 208, 85)), 6.0)
         self.restyle()

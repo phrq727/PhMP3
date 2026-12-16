@@ -33,6 +33,7 @@ import i18n
 from i18n import tr
 import ui_immersive
 from ui_immersive import ImmersiveView
+import updater
 from video_vhs import VIDEO, is_video, decode_video_audio, video_duration, video_thumb_image
 
 AUDIO = {'.mp3', '.flac', '.ogg', '.wav'}
@@ -817,6 +818,9 @@ class Main(QMainWindow):
         self.setWindowTitle('PhMP3')
         self.resize(1300, 800)
         self.st = self.load_state()
+        self.upd_check = bool(self.st.get('upd_check', True))
+        self.upd_skip = str(self.st.get('upd_skip', ''))
+        self._upd_busy = False
         self.eng = Engine(device_name=self.st.get('audio_device', ''),
                           analog_fx=bool(self.st.get('analog_fx', False)))
         self.loader = Loader()
@@ -977,7 +981,7 @@ class Main(QMainWindow):
                  shelf_scale=self.imm.shelf_scale,
                  album_order=self.album_order,
                  hidden_albums=sorted(self.hidden_albums), scratch_raw=self.imm.scratch_raw,
-                 linked_albums=self.linked_albums, comp=self.comp_cfg, tonearm=self.imm.tonearm, reactive=self.imm.reactive, rev_fader=self.imm.rev_fader, theme=theme.state(),
+                 linked_albums=self.linked_albums, comp=self.comp_cfg, tonearm=self.imm.tonearm, reactive=self.imm.reactive, rev_fader=self.imm.rev_fader, theme=theme.state(), upd_check=self.upd_check, upd_skip=self.upd_skip,
                  win_pos=self._capture_win_pos())
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -2342,6 +2346,7 @@ if __name__ == '__main__':
     w = Main()
     w.start_server()
     w.show_restored()
+    updater.on_startup(w)
     if open_args:
         QTimer.singleShot(300, lambda: w.open_paths(open_args))
     code = app.exec()
